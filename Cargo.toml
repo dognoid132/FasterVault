@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/vault-cli", "crates/vaultd", "crates/vault-core"]
+resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
