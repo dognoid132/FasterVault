@@ -3,6 +3,11 @@ name = "vault-cli"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "vault"
+path = "src/main.rs"
+
 [dependencies]
 vault-core = { path = "../vault-core" }
 serde_json = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
