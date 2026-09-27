@@ -88,7 +88,7 @@ impl CommonArgs {
             }
         }
 
-        // 全部验证成功后，再更新参数。
+        // Update the arguments only after all validation succeeds.
         self.vault = Some(vault);
         self.files = files;
 
