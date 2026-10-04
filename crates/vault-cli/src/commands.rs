@@ -1,4 +1,5 @@
 use clap::{Args, Subcommand};
+use std::net::SocketAddr;
 
 #[derive(Subcommand)]
 pub enum Commands {
@@ -40,8 +41,13 @@ pub struct AskArgs {
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
+    /// Print the service status as JSON.
     #[arg(long)]
     pub json: bool,
+
+    /// Address of the local vaultd service.
+    #[arg(long, default_value = "127.0.0.1:7878", value_name = "IP:PORT")]
+    pub server: SocketAddr,
 }
 
 #[derive(Args, Debug)]

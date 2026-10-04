@@ -38,12 +38,16 @@ impl DaemonConfig {
             )));
         }
 
-        self.listen_addr.parse::<SocketAddr>().map_err(|error| {
+        let address = self.listen_addr.parse::<SocketAddr>().map_err(|error| {
             ConfigError::new(format!(
                 "invalid listen_addr '{}': {error}",
                 self.listen_addr
             ))
         })?;
+
+        if !address.ip().is_loopback() {
+            return Err(ConfigError::new("listen_addr must use a loopback address"));
+        }
 
         Ok(())
     }
@@ -54,7 +58,7 @@ pub fn load_config(path: &Path) -> Result<DaemonConfig, ConfigError> {
         ConfigError::new(format!("cannot read config '{}': {error}", path.display()))
     })?;
 
-    let config: DaemonConfig = toml::from_str(&text).map_err(|error| {
+    let mut config: DaemonConfig = toml::from_str(&text).map_err(|error| {
         ConfigError::new(format!(
             "cannot parse TOML config '{}': {error}",
             path.display()
@@ -62,6 +66,14 @@ pub fn load_config(path: &Path) -> Result<DaemonConfig, ConfigError> {
     })?;
 
     config.validate()?;
+
+    // Resolve relative paths against the daemon's startup working directory.
+    config.vault_path = fs::canonicalize(&config.vault_path).map_err(|error| {
+        ConfigError::new(format!(
+            "cannot resolve Vault '{}': {error}",
+            config.vault_path.display()
+        ))
+    })?;
 
     Ok(config)
 }
@@ -84,6 +96,34 @@ mod tests {
     }
 
     #[test]
+    fn rejects_non_loopback_addresses() {
+        for address in ["0.0.0.0:7878", "[::]:7878", "192.0.2.1:7878"] {
+            let config = DaemonConfig {
+                vault_path: env::current_dir().unwrap(),
+                listen_addr: address.to_owned(),
+            };
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("loopback")
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_ipv4_and_ipv6_loopback_addresses() {
+        for address in ["127.0.0.1:7878", "[::1]:7878", "127.0.0.1:0"] {
+            let config = DaemonConfig {
+                vault_path: env::current_dir().unwrap(),
+                listen_addr: address.to_owned(),
+            };
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn loads_valid_config() {
         let root = temporary_directory("valid-config");
         let vault = root.join("vault");
@@ -101,7 +141,7 @@ mod tests {
 
         let config = load_config(&config_path).unwrap();
 
-        assert_eq!(config.vault_path, vault);
+        assert_eq!(config.vault_path, fs::canonicalize(&vault).unwrap());
         assert_eq!(config.listen_addr, "127.0.0.1:7878");
 
         fs::remove_dir_all(root).unwrap();

@@ -1,31 +1,41 @@
 mod cli;
+mod client;
 mod commands;
 mod handlers;
 
 use crate::cli::Cli;
 use crate::commands::Commands;
 use clap::Parser;
+use std::process::ExitCode;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("vault: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
     let Cli {
         mut commons,
         command,
     } = Cli::parse();
 
-    if matches!(&command, Commands::Status(_)) && !commons.files.is_empty() {
-        return Err("status doesnt support --files".into());
+    // Status must preserve an omitted Vault instead of defaulting to the CWD.
+    if !matches!(&command, Commands::Status(_)) {
+        commons.resolve_paths().map_err(|error| error.to_string())?;
     }
-
-    commons.resolve_paths()?;
 
     match command {
         Commands::Index(args) => handlers::handle_index(&commons, args),
         Commands::Search(args) => handlers::handle_search(&commons, args),
         Commands::Context(args) => handlers::handle_context(&commons, args),
         Commands::Ask(args) => handlers::handle_ask(&commons, args),
-        Commands::Status(args) => handlers::handle_status(&commons, args),
+        Commands::Status(args) => handlers::handle_status(&commons, args).await,
         Commands::Watch(args) => handlers::handle_watch(&commons, args),
-    }?;
-
-    Ok(())
+    }
 }

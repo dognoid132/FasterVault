@@ -11,3 +11,5 @@ path = "src/main.rs"
 vault-core = { path = "../vault-core" }
 serde_json = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
+reqwest = { workspace = true }
+tokio = { workspace = true }
