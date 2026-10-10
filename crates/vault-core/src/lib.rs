@@ -23,3 +23,22 @@ pub struct NoteChunk {
     /// One-based source line number, inclusive.
     pub end_line: usize,
 }
+
+/// A persisted chunk and the revision of its source file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredChunk {
+    pub chunk_id: i64,
+    pub file_id: i64,
+    pub revision: i64,
+    pub chunk: NoteChunk,
+}
+
+/// Counts from one successfully committed import.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub deleted: usize,
+    pub total_chunks: usize,
+}

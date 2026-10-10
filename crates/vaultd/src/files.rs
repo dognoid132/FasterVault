@@ -30,6 +30,11 @@ impl VaultFiles {
         Ok(Self { root })
     }
 
+    /// Returns the canonical Vault root used for all path checks.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Lists Markdown files in fixed order without following child symlinks.
     pub fn scan(&self) -> io::Result<Vec<PathBuf>> {
         let mut paths = BTreeSet::new();
