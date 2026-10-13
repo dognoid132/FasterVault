@@ -121,3 +121,80 @@ cargo check --workspace --all-targets --locked
 cargo fmt --all -- --check
 git diff --check
 ```
+
+
+## W05: bilingual keyword search
+
+The search library and `search_vault` example build a persistent Tantivy index
+from the existing SQLite snapshot. SQLite remains the source of original text,
+paths, revisions, and byte/line positions. Formal CLI and HTTP integration is
+scheduled for W06; `vault index/search` remain placeholders and daemon
+`index_ready` remains `false`. Tags are planned but not implemented in W05.
+
+Run from the repository root:
+
+```bash
+cargo run -p vaultd --example store_vault -- --db .fastervault-dev/metadata.sqlite import --vault fixtures/vault
+cargo run -p vaultd --example search_vault -- --db .fastervault-dev/metadata.sqlite --index .fastervault-dev/tantivy rebuild
+cargo run -p vaultd --example search_vault -- --db .fastervault-dev/metadata.sqlite --index .fastervault-dev/tantivy search "CancellationToken" --limit 5
+cargo run -p vaultd --example search_vault -- --db .fastervault-dev/metadata.sqlite --index .fastervault-dev/tantivy search "任务取消" --limit 5
+```
+
+One mixed chunk can be found with English, Chinese, or mixed keywords.
+Jieba search-mode tokenization, Unicode word filtering, and lowercase processing
+are registered both when building and opening an index. English matching ignores
+case; Chinese matching uses the same segmentation as the stored text. It does
+not translate terms or infer synonyms.
+
+Plain query tokens use AND by default and may match across title and text.
+Native grammar is parsed by Tantivy; OR, AND, grouping, negative terms, boosts,
+field selectors, and quoted phrases retain their grammar. Quoted text uses
+native positional phrase matching. Empty or termless queries, malformed syntax,
+unknown fields, and exclusively negative queries fail rather than returning a
+successful empty array.
+
+Limit is 1 through 50, default 5. Scores are BM25 relevance values, not confidence
+percentages. Results have the form `{"score": ..., "stored": StoredChunk}`.
+Tantivy document addresses are never exposed as persistent chunk IDs.
+Valid queries without matches return `[]`.
+
+To restrict search, append `--files week03/sections.md`; repeat the flag for
+multiple files. Paths must be exact SQLite snapshot paths relative to the Vault.
+Absolute paths and parent traversal are rejected. A known empty note is a valid
+scope with no results; an unknown path is an error. Scope filtering happens
+before Top-K selection, and source files need not still exist on disk.
+
+SQLite import and Tantivy rebuild are separate steps. After a successful import
+changes the snapshot, search refuses the old index and asks for rebuild. The
+fingerprint covers the Vault binding, SQLite schema version, sorted file
+identity/hash/revision metadata (including empty notes), and stored chunks.
+Queries hold one SQLite read transaction through validation and source lookup.
+The first implementation reads and fingerprints the full snapshot for each
+query; its cost is included in the baseline rather than hidden.
+
+Rebuild creates an independent `generation-*` directory, commits and validates
+it, checks the SQLite snapshot again, then atomically replaces `CURRENT`.
+A filesystem lock rejects competing rebuilds. Failed unpublished generations
+are cleaned up; successfully published old generations are retained, with
+automatic garbage collection deferred. An old generation is usable only while
+its fingerprint still matches SQLite. Version, metadata, and document count
+mismatches fail explicitly; unknown indexes are never repaired automatically.
+
+Successful JSON is written only after validation or publication. Failures go to
+stderr and return a nonzero exit status. Existing notes and SQLite import
+behavior are unchanged by rebuild/search.
+
+Validation and the reproducible small baseline:
+
+```bash
+cargo test --workspace --locked
+cargo check --workspace --all-targets --locked
+cargo fmt --all -- --check
+git diff --check
+cargo test -p vaultd --test search --locked search_baseline -- --ignored --nocapture
+```
+
+The cross-process tests use Cargo-built example binaries; run the full workspace
+suite or build `cargo build -p vaultd --examples` before selecting a single
+integration test with `--test`. Baseline details are in `docs/search-baseline.md`.
+AI-generated tests and measurements do not count toward the weekly 25 hours.

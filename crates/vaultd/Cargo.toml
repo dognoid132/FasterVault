@@ -20,6 +20,9 @@ pulldown-cmark = { workspace = true }
 
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
+tantivy = { workspace = true }
+tantivy-jieba = { workspace = true }
+fs2 = { workspace = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

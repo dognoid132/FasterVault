@@ -42,3 +42,18 @@ pub struct ImportSummary {
     pub deleted: usize,
     pub total_chunks: usize,
 }
+
+/// A ranked match with its source snapshot and persistent identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub score: f32,
+    pub stored: StoredChunk,
+}
+
+/// Metadata from a successfully published full index generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebuildSummary {
+    pub generation: String,
+    pub indexed_chunks: usize,
+    pub snapshot: String,
+}
