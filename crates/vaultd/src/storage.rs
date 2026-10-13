@@ -12,7 +12,7 @@ use vault_core::{ImportSummary, NoteChunk, StoredChunk};
 
 use crate::{PreparedDocument, files::VaultFiles, prepare_documents};
 
-const SCHEMA_VERSION: i64 = 1;
+pub(crate) const SCHEMA_VERSION: i64 = 1;
 const APPLICATION_ID: i64 = 0x46564c54;
 const SCHEMA: &str = "
 CREATE TABLE metadata (
@@ -50,6 +50,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub enum StoreError {
     Io(io::Error),
     Sqlite(rusqlite::Error),
+    Json(serde_json::Error),
     Invalid(String),
 }
 
@@ -58,6 +59,7 @@ impl fmt::Display for StoreError {
         match self {
             Self::Io(error) => write!(f, "{error}"),
             Self::Sqlite(error) => write!(f, "SQLite: {error}"),
+            Self::Json(error) => write!(f, "snapshot serialization: {error}"),
             Self::Invalid(message) => write!(f, "{message}"),
         }
     }
@@ -68,6 +70,7 @@ impl Error for StoreError {
         match self {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
+            Self::Json(error) => Some(error),
             Self::Invalid(_) => None,
         }
     }
@@ -85,12 +88,71 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+impl From<serde_json::Error> for StoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+/// Keeps the SQLite read transaction alive for fingerprinting and source lookup.
+pub(crate) struct ReadSnapshot<'a> {
+    _transaction: rusqlite::Transaction<'a>,
+    pub vault_root: String,
+    pub fingerprint: String,
+    pub files: BTreeSet<String>,
+    pub chunks: Vec<StoredChunk>,
+}
+
 /// Synchronous snapshot storage for one Vault, independent of CLI and HTTP.
 pub struct SqliteStore {
     connection: Connection,
 }
 
 impl SqliteStore {
+    pub(crate) fn read_snapshot(&mut self) -> Result<ReadSnapshot<'_>> {
+        let transaction = self.connection.transaction()?;
+        let vault_root: String = transaction
+            .query_row(
+                "SELECT vault_root FROM metadata WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::Invalid("database has no imported Vault; run import first".into())
+            })?;
+        let file_metadata = transaction
+            .prepare(
+                "SELECT file_id, file_path, content_hash, revision FROM files ORDER BY file_path",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let chunks = transaction
+            .prepare(&format!("{SELECT_CHUNKS} ORDER BY c.chunk_id"))?
+            .query_map([], stored_chunk)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let encoded = serde_json::to_vec(&(SCHEMA_VERSION, &vault_root, &file_metadata, &chunks))?;
+        let fingerprint = format!("{:x}", Sha256::digest(&encoded));
+        let files = file_metadata
+            .into_iter()
+            .map(|(_, path, _, _)| path)
+            .collect();
+        Ok(ReadSnapshot {
+            _transaction: transaction,
+            vault_root,
+            fingerprint,
+            files,
+            chunks,
+        })
+    }
+
     /// Creates parent directories and initializes only an empty database.
     pub fn open(path: &Path) -> Result<Self> {
         validate_database_path(path)?;

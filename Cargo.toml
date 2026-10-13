@@ -20,3 +20,6 @@ pulldown-cmark = { version = "0.13", default-features = false }
 
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 sha2 = "0.10"
+tantivy = { version = "=0.26.2", default-features = false, features = ["mmap", "lz4-compression"] }
+tantivy-jieba = "=0.20.0"
+fs2 = "0.4"
