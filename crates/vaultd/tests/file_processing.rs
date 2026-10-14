@@ -40,22 +40,18 @@ impl Drop for Fixture {
 }
 
 fn assert_source_positions(text: &str, chunks: &[vault_core::NoteChunk]) {
+    let line_at = |offset: usize| {
+        let bytes = text.as_bytes();
+        1 + bytes[..offset]
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| **b == b'\n' || (**b == b'\r' && bytes.get(i + 1) != Some(&b'\n')))
+            .count()
+    };
     for chunk in chunks {
         assert_eq!(chunk.text, text[chunk.start_byte..chunk.end_byte]);
-        assert_eq!(
-            chunk.start_line,
-            1 + text.as_bytes()[..chunk.start_byte]
-                .iter()
-                .filter(|byte| **byte == b'\n')
-                .count()
-        );
-        assert_eq!(
-            chunk.end_line,
-            1 + text.as_bytes()[..chunk.end_byte - 1]
-                .iter()
-                .filter(|byte| **byte == b'\n')
-                .count()
-        );
+        assert_eq!(chunk.start_line, line_at(chunk.start_byte));
+        assert_eq!(chunk.end_line, line_at(chunk.end_byte - 1));
     }
 }
 
@@ -262,6 +258,17 @@ fn setext_heading_is_recognized() {
 }
 
 #[test]
+fn carriage_return_lines_preserve_source_and_correct_positions() {
+    let fixture = Fixture::new();
+    let source = "# Heading\r\rbody one\rbody two\r";
+    let chunks = fixture.chunks(source);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].text, "body one\rbody two\r");
+    assert_eq!((chunks[0].start_byte, chunks[0].end_byte), (11, 29));
+    assert_eq!((chunks[0].start_line, chunks[0].end_line), (3, 4));
+}
+
+#[test]
 fn crlf_and_missing_final_newline_have_correct_lines() {
     let fixture = Fixture::new();
     let text = "# 标题\r\n\r\n第一行\r\n第二行";
@@ -327,4 +334,16 @@ fn non_utf8_relative_filename_is_rejected() {
     let name = OsString::from_vec(vec![0xff, b'.', b'm', b'd']);
     fs::write(fixture.0.join(name), "text").unwrap();
     assert!(VaultFiles::new(&fixture.0).unwrap().scan().is_err());
+}
+
+#[test]
+fn mixed_endings_frontmatter_unicode_and_code_keep_exact_source_positions() {
+    let text = "---\r\ntags: [rust]\n---\r\n# 中文\n\r正文\r\n\r```rust\rlet x = 1;\n```\r\n\r\n# Next\r\r尾段";
+    let chunks = Fixture::new().chunks(text);
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+    assert_eq!(chunks[0].text, "正文\r\n\r```rust\rlet x = 1;\n```\r\n");
+    assert_eq!((chunks[0].start_line, chunks[0].end_line), (6, 10));
+    assert_eq!(chunks[1].text, "尾段");
+    assert_eq!((chunks[1].start_line, chunks[1].end_line), (14, 14));
+    assert_source_positions(text, &chunks);
 }

@@ -70,7 +70,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let app = build_router(status);
 
     // Bind the listener only after the configuration has been validated.
-    let listener = TcpListener::bind(&config.listen_addr)
+    let listener = TcpListener::bind(config.listen_addr)
         .await
         .map_err(|error| {
             io::Error::new(

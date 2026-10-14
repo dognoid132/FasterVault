@@ -124,7 +124,7 @@ fn append_chunk(
 }
 
 fn leading_blank_bytes(text: &str) -> usize {
-    text.split_inclusive('\n')
+    source_lines(text)
         .take_while(|line| line.trim().is_empty())
         .map(str::len)
         .sum()
@@ -133,13 +133,37 @@ fn leading_blank_bytes(text: &str) -> usize {
 fn without_trailing_blank_lines(text: &str) -> &str {
     let mut end = 0;
     let mut offset = 0;
-    for line in text.split_inclusive('\n') {
+    for line in source_lines(text) {
         offset += line.len();
         if !line.trim().is_empty() {
             end = offset;
         }
     }
     &text[..end]
+}
+
+// Keep the original bytes: CRLF is one ending, and a bare CR or LF is also an ending.
+fn source_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut remaining = text;
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let bytes = remaining.as_bytes();
+        let end = bytes
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .map_or(bytes.len(), |i| {
+                i + if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                }
+            });
+        let (line, rest) = remaining.split_at(end);
+        remaining = rest;
+        Some(line)
+    })
 }
 
 /// Maps source byte offsets to one-based lines without recounting every prefix.
@@ -150,11 +174,13 @@ struct LineOffsets {
 impl LineOffsets {
     fn new(text: &str) -> Self {
         let mut starts = vec![0];
-        starts.extend(
-            text.bytes()
-                .enumerate()
-                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset + 1)),
-        );
+        let mut offset = 0;
+        for line in source_lines(text) {
+            offset += line.len();
+            if line.ends_with(['\r', '\n']) {
+                starts.push(offset);
+            }
+        }
         Self { starts }
     }
 

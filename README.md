@@ -39,6 +39,7 @@ Output is a JSON array. Each chunk contains `file_path`, `title`, `text`,
 Vault-relative paths. Byte ranges are zero-based, with an exclusive end; line
 numbers are one-based and inclusive. `text` is the exact original source slice
 for that byte range, preserving indentation, internal blank lines, and line endings.
+LF, CRLF, and bare CR each count as one line ending for trimming and positions.
 
 Chunks contain the body between consecutive top-level headings. Heading markers,
 recognized opening YAML frontmatter, and blank boundary lines are omitted.
@@ -92,7 +93,13 @@ Renaming is deletion plus insertion; the new path begins at revision 1.
 All selected files are read, parsed, and hashed before starting one write
 transaction. Invalid selections, failed reads, or failed SQL operations leave
 previously committed snapshots unchanged. A failed first import also leaves
-Vault binding unset. Competing writers time out after two seconds. Files are
+Vault binding unset. A stable database-side `.import.lock` is acquired before
+reading files and held through commit. Another FasterVault import immediately
+returns `ImportBusy`; it does not queue or wait. Opening a connection does not
+acquire or create that lock; writable initialization is serialized by a SQLite
+transaction. Read-only open/list/get do not acquire or create the import lock.
+Relative paths and symlinks resolve to the same lock; writable database hard links are rejected on Unix.
+SQLite retains its two-second timeout for unrelated external SQL writers. Files are
 stored even when they contain no chunks. Notes themselves are never modified.
 
 New files start at revision 1. Unchanged content keeps file ID, chunk IDs, and
@@ -162,7 +169,8 @@ To restrict search, append `--files week03/sections.md`; repeat the flag for
 multiple files. Paths must be exact SQLite snapshot paths relative to the Vault.
 Absolute paths and parent traversal are rejected. A known empty note is a valid
 scope with no results; an unknown path is an error. Scope filtering happens
-before Top-K selection, and source files need not still exist on disk.
+before Top-K selection without changing relevance scores, and source files
+need not still exist on disk.
 
 SQLite import and Tantivy rebuild are separate steps. After a successful import
 changes the snapshot, search refuses the old index and asks for rebuild. The
@@ -174,11 +182,38 @@ query; its cost is included in the baseline rather than hidden.
 
 Rebuild creates an independent `generation-*` directory, commits and validates
 it, checks the SQLite snapshot again, then atomically replaces `CURRENT`.
-A filesystem lock rejects competing rebuilds. Failed unpublished generations
-are cleaned up; successfully published old generations are retained, with
-automatic garbage collection deferred. An old generation is usable only while
-its fingerprint still matches SQLite. Version, metadata, and document count
-mismatches fail explicitly; unknown indexes are never repaired automatically.
+A rebuild lock rejects competing rebuilds. Searches hold a shared `READERS.lock`
+from before reading `CURRENT` until their readers have closed. Publication takes
+the exclusive lock, waits for those searches, then switches `CURRENT` and deletes
+only the directory that CURRENT previously selected. Building the new index does
+not block searches; publication and old-directory removal briefly do. Lock files
+are permanent coordination files and must not be removed while processes run.
+On Unix, directory entries are synced before the old index is removed.
+
+The index root is program-owned: do not put user files inside it or manually
+replace internal directories. There is no generation registry or ownership receipt.
+Normal failures before publication clean up the unpublished build and preserve
+CURRENT. Process crashes can leave directories that require manual cleanup.
+If old-directory removal fails after publication, the command reports that the
+new index was published and old data must be removed manually. The new index
+remains searchable. Later rebuilds do not retry removing that leftover, scan
+historical generations, or recover abandoned builds.
+
+The root must be outside the Vault, including through symlinks. An existing CURRENT
+must select a regular generation directory whose snapshot metadata binds it to the
+same Vault. With no CURRENT, only a new/empty root or one containing coordination
+files is accepted; other nonempty directories need manual cleanup or a fresh path.
+Existing CURRENT-based indexes remain usable; legacy INDEX_STATE.json and receipt
+files are ignored, and unselected directories are not collected. Search reads
+CURRENT, the current generation metadata, and the existing reader lock. Version,
+Vault, snapshot, document count, and hit revision checks remain in place; search
+never initializes or repairs the index.
+
+For development databases that contain positions from before the CR fix,
+import into a fresh database and rebuild the index. Same-hash imports skip
+existing records; Tantivy rebuild does not reparse Markdown. Bare-CR YAML
+frontmatter is still not recognized correctly by the current Markdown parser;
+the source-position fix does not change its frontmatter recognition.
 
 Successful JSON is written only after validation or publication. Failures go to
 stderr and return a nonzero exit status. Existing notes and SQLite import

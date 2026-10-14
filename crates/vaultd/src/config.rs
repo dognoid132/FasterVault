@@ -9,7 +9,7 @@ use std::{
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct DaemonConfig {
     pub vault_path: PathBuf,
-    pub listen_addr: String,
+    pub listen_addr: SocketAddr,
 }
 
 #[derive(Debug)]
@@ -38,14 +38,7 @@ impl DaemonConfig {
             )));
         }
 
-        let address = self.listen_addr.parse::<SocketAddr>().map_err(|error| {
-            ConfigError::new(format!(
-                "invalid listen_addr '{}': {error}",
-                self.listen_addr
-            ))
-        })?;
-
-        if !address.ip().is_loopback() {
+        if !self.listen_addr.ip().is_loopback() {
             return Err(ConfigError::new("listen_addr must use a loopback address"));
         }
 
@@ -100,7 +93,7 @@ mod tests {
         for address in ["0.0.0.0:7878", "[::]:7878", "192.0.2.1:7878"] {
             let config = DaemonConfig {
                 vault_path: env::current_dir().unwrap(),
-                listen_addr: address.to_owned(),
+                listen_addr: address.parse().unwrap(),
             };
             assert!(
                 config
@@ -117,7 +110,7 @@ mod tests {
         for address in ["127.0.0.1:7878", "[::1]:7878", "127.0.0.1:0"] {
             let config = DaemonConfig {
                 vault_path: env::current_dir().unwrap(),
-                listen_addr: address.to_owned(),
+                listen_addr: address.parse().unwrap(),
             };
             config.validate().unwrap();
         }
@@ -142,7 +135,7 @@ mod tests {
         let config = load_config(&config_path).unwrap();
 
         assert_eq!(config.vault_path, fs::canonicalize(&vault).unwrap());
-        assert_eq!(config.listen_addr, "127.0.0.1:7878");
+        assert_eq!(config.listen_addr, "127.0.0.1:7878".parse().unwrap());
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -151,7 +144,7 @@ mod tests {
     fn rejects_missing_vault_directory() {
         let config = DaemonConfig {
             vault_path: temporary_directory("missing-vault"),
-            listen_addr: "127.0.0.1:7878".to_owned(),
+            listen_addr: "127.0.0.1:7878".parse().unwrap(),
         };
 
         let error = config.validate().unwrap_err();
@@ -161,13 +154,19 @@ mod tests {
 
     #[test]
     fn rejects_invalid_listen_address() {
-        let config = DaemonConfig {
-            vault_path: env::current_dir().unwrap(),
-            listen_addr: "not-an-address".to_owned(),
-        };
+        let root = temporary_directory("invalid-address");
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join("vaultd.toml");
+        fs::write(
+            &config_path,
+            format!("vault_path = {root:?}\nlisten_addr = \"not-an-address\"\n"),
+        )
+        .unwrap();
 
-        let error = config.validate().unwrap_err();
+        let error = load_config(&config_path).unwrap_err();
 
-        assert!(error.to_string().contains("invalid listen_addr"));
+        assert!(error.to_string().contains("cannot parse TOML config"));
+        assert!(error.to_string().contains("listen_addr"));
+        fs::remove_dir_all(root).unwrap();
     }
 }

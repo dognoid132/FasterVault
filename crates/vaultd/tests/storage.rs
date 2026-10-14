@@ -1,3 +1,4 @@
+use fs2::FileExt;
 use rusqlite::{Connection, params};
 use std::{
     fs,
@@ -71,6 +72,69 @@ fn selected(names: &[&str]) -> Vec<PathBuf> {
 }
 
 #[test]
+fn held_import_lock_allows_open_but_rejects_import_without_changing_data() {
+    let fixture = Fixture::new();
+    fixture.write("note.md", "version 1");
+    let mut store = fixture.store();
+    store.import(&fixture.vault, &[]).unwrap();
+    let before = store.list().unwrap();
+    let mut lock_path = fs::canonicalize(&fixture.db).unwrap().into_os_string();
+    lock_path.push(".import.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(lock_path))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    fixture.write("note.md", "version 2");
+    let result = store.import(&fixture.vault, &[]);
+    assert!(result.is_err());
+    let mut reopened = SqliteStore::open(&fixture.db).unwrap();
+    assert_eq!(reopened.list().unwrap(), before);
+    assert!(matches!(
+        reopened.import(&fixture.vault, &[]),
+        Err(vaultd::storage::StoreError::ImportBusy(_))
+    ));
+    assert_eq!(store.list().unwrap(), before);
+    assert_eq!(
+        SqliteStore::open_existing(&fixture.db)
+            .unwrap()
+            .list()
+            .unwrap(),
+        before
+    );
+    drop(lock);
+    store.import(&fixture.vault, &[]).unwrap();
+    assert_eq!(store.list().unwrap()[0].chunk.text, "version 2");
+}
+
+#[test]
+fn competing_import_is_rejected_before_reading_and_releases_the_lock() {
+    let fixture = Fixture::new();
+    fixture.write("a.md", "old");
+    let mut store = fixture.store();
+    store.import(&fixture.vault, &[]).unwrap();
+    let before = store.list().unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(fixture.db.with_file_name("metadata.sqlite.import.lock"))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    fixture.write("a.md", "new");
+    let error = store.import(&fixture.vault, &[]).unwrap_err();
+    assert!(error.to_string().contains("import is busy"), "{error}");
+    assert_eq!(store.list().unwrap(), before);
+    drop(lock);
+    assert_eq!(store.import(&fixture.vault, &[]).unwrap().updated, 1);
+    assert_eq!(store.list().unwrap()[0].chunk.text, "new");
+}
+
+#[test]
 fn initializes_reopens_and_reads_empty_database() {
     let fixture = Fixture::new();
     assert!(!fixture.db.parent().unwrap().exists());
@@ -130,6 +194,29 @@ fn unknown_schema_is_not_adopted_or_repaired() {
     assert_eq!(value, "keep");
     connection.pragma_update(None, "user_version", 1).unwrap();
     assert!(SqliteStore::open(&fixture.db).is_err());
+}
+
+#[test]
+fn sqlite_like_table_names_are_not_mistaken_for_internal_tables() {
+    for table in ["sqliteXnotes", "sqlitex", "SQLITEXnotes"] {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.db.parent().unwrap()).unwrap();
+        let connection = Connection::open(&fixture.db).unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE {table} (value TEXT); INSERT INTO {table} VALUES ('keep');"
+            ))
+            .unwrap();
+        assert!(SqliteStore::open(&fixture.db).is_err(), "{table}");
+        let value: String = connection
+            .query_row(&format!("SELECT value FROM {table}"), [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "keep");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
+    }
 }
 
 #[test]
@@ -636,4 +723,60 @@ fn failed_scan_does_not_delete_existing_snapshots() {
     fs::set_permissions(&blocked, permissions).unwrap();
     assert!(result.is_err());
     assert_eq!(store.list().unwrap(), before);
+}
+
+#[test]
+fn real_import_process_is_rejected_while_another_process_holds_the_lock() {
+    let fixture = Fixture::new();
+    fixture.write("a.md", "old");
+    let mut store = fixture.store();
+    store.import(&fixture.vault, &[]).unwrap();
+    let before = store.list().unwrap();
+    let mut name = fs::canonicalize(&fixture.db).unwrap().into_os_string();
+    name.push(".import.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(name))
+        .unwrap();
+    FileExt::lock_exclusive(&lock).unwrap();
+    fixture.write("a.md", "new");
+    let executable = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples/store_vault");
+    let run = || {
+        std::process::Command::new(&executable)
+            .arg("--db")
+            .arg(&fixture.db)
+            .arg("import")
+            .arg("--vault")
+            .arg(&fixture.vault)
+            .output()
+            .unwrap()
+    };
+    let start = std::time::Instant::now();
+    let rejected = run();
+    let elapsed = start.elapsed();
+    drop(lock);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("import is busy"));
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "waited {elapsed:?}"
+    );
+    assert_eq!(store.list().unwrap(), before);
+    let retry = run();
+    assert!(
+        retry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    assert_eq!(store.list().unwrap()[0].chunk.text, "new");
 }

@@ -57,6 +57,76 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn rebuild_rejects_unmanaged_nonempty_directory_without_touching_user_files() {
+    let f = Fixture::new();
+    f.write("note.md", "alpha");
+    let mut store = f.open();
+    store.import(&f.vault, &[]).unwrap();
+    let backup = f.index.join("generation-backup");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("valuable.md"), "user note").unwrap();
+    let pointer = f.index.join("CURRENT-generation-user.tmp");
+    fs::write(&pointer, "user data").unwrap();
+    assert!(SearchIndex::new(&f.index).rebuild(&mut store).is_err());
+    assert_eq!(
+        fs::read_to_string(backup.join("valuable.md")).unwrap(),
+        "user note"
+    );
+    assert_eq!(fs::read_to_string(pointer).unwrap(), "user data");
+    assert!(!f.index.join("CURRENT").exists());
+    assert!(!f.index.join("REBUILD.lock").exists());
+}
+
+#[test]
+fn rebuild_only_removes_the_previous_current_directory() {
+    let f = Fixture::new();
+    f.write("note.md", "alpha");
+    let (mut store, index) = f.ready();
+    let old = f.current();
+    for name in ["generation-backup", "generation-1-2-3"] {
+        let backup = f.index.join(name);
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("valuable.md"), "user note").unwrap();
+    }
+    let pointer = f.index.join("CURRENT-generation-user.tmp");
+    fs::write(&pointer, "user data").unwrap();
+    index.rebuild(&mut store).unwrap();
+    assert!(!f.index.join(old.trim()).exists());
+    for name in ["generation-backup", "generation-1-2-3"] {
+        assert_eq!(
+            fs::read_to_string(f.index.join(name).join("valuable.md")).unwrap(),
+            "user note"
+        );
+    }
+    assert_eq!(fs::read_to_string(pointer).unwrap(), "user data");
+}
+
+#[test]
+fn rebuild_rejects_index_inside_vault_before_creating_it() {
+    let f = Fixture::new();
+    f.write("note.md", "alpha");
+    let mut store = f.open();
+    store.import(&f.vault, &[]).unwrap();
+    let directory = f.vault.join("new-index");
+    assert!(SearchIndex::new(&directory).rebuild(&mut store).is_err());
+    assert!(!directory.exists());
+}
+
+#[test]
+fn carriage_return_source_positions_survive_storage_and_search() {
+    let f = Fixture::new();
+    let source = "# Heading\r\rbody one\rbody two\r";
+    f.write("note.md", source);
+    let (mut store, index) = f.ready();
+    let hits = index.search(&mut store, "body", 5, &[]).unwrap();
+    assert_eq!(hits.len(), 1);
+    let chunk = &hits[0].stored.chunk;
+    assert_eq!((chunk.start_line, chunk.end_line), (3, 4));
+    assert_eq!((chunk.start_byte, chunk.end_byte), (11, 29));
+    assert_eq!(chunk.text, &source[11..29]);
+}
+
+#[test]
 fn same_chunk_matches_chinese_english_case_and_mixed_queries() {
     let f = Fixture::new();
     f.write(
@@ -176,6 +246,24 @@ fn top_k_is_ranked_and_path_filter_is_applied_before_collecting() {
         .unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].stored.chunk.file_path, Path::new("selected.md"));
+    assert_eq!(
+        filtered[0],
+        *all.iter()
+            .find(|hit| hit.stored.chunk.file_path == Path::new("selected.md"))
+            .unwrap()
+    );
+    // File scope changes membership, never the relevance scores or ordering.
+    assert_eq!(
+        all,
+        index
+            .search(
+                &mut store,
+                "alpha",
+                50,
+                &[PathBuf::from("other.md"), PathBuf::from("selected.md")],
+            )
+            .unwrap()
+    );
     assert!(
         index
             .search(&mut store, "alpha", 5, &[PathBuf::from("empty.md")])
@@ -225,7 +313,7 @@ fn unchanged_import_remains_searchable_and_rebuild_does_not_duplicate() {
     let rebuilt = index.rebuild(&mut store).unwrap();
     assert_eq!(rebuilt.indexed_chunks, 1);
     assert_ne!(f.current(), first);
-    assert!(f.index.join(first.trim()).exists());
+    assert!(!f.index.join(first.trim()).exists());
     let after = index.search(&mut store, "alpha", 5, &[]).unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].stored, before[0].stored);
@@ -305,6 +393,9 @@ fn different_vault_database_cannot_reuse_an_index() {
     let mut other_store = other.open();
     other_store.import(&other.vault, &[]).unwrap();
     assert!(index.search(&mut other_store, "alpha", 5, &[]).is_err());
+    let before = f.current();
+    assert!(index.rebuild(&mut other_store).is_err());
+    assert_eq!(f.current(), before);
     assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
 }
 

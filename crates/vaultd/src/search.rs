@@ -14,7 +14,7 @@ use std::{
 use tantivy::{
     Index, TantivyDocument, Term,
     collector::TopDocs,
-    query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, TermQuery},
+    query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser, TermQuery},
     query_grammar::{self, Delimiter, UserInputAst, UserInputLeaf},
     schema::{
         Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
@@ -119,15 +119,53 @@ impl SearchIndex {
             let snapshot = store.read_snapshot()?;
             (snapshot.vault_root, snapshot.fingerprint, snapshot.chunks)
         };
-        fs::create_dir_all(&self.directory)?;
+        let directory = resolve_index_path(&self.directory)?;
+        if directory.starts_with(&vault_root) {
+            return Err(invalid("index directory must be outside the Vault"));
+        }
+        // This directory is program-owned. Without CURRENT, only coordination files
+        // are accepted; incomplete builds from a crashed first run need manual cleanup.
+        if !directory.join("CURRENT").exists() {
+            match fs::read_dir(&directory) {
+                Ok(mut entries) => {
+                    if entries.any(|entry| {
+                        entry.map_or(true, |e| {
+                            e.file_name() != "REBUILD.lock" && e.file_name() != "READERS.lock"
+                        })
+                    }) {
+                        return Err(invalid(
+                            "nonempty index directory has no CURRENT; use an empty directory or clean it manually",
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        fs::create_dir_all(&directory)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.directory.join("REBUILD.lock"))?;
+            .open(directory.join("REBUILD.lock"))?;
         FileExt::try_lock_exclusive(&lock)
             .map_err(|error| SearchError::Invalid(format!("index rebuild is locked: {error}")))?;
+
+        let previous = current_generation(&directory)?;
+        if let Some(previous) = &previous {
+            let manifest: Manifest =
+                serde_json::from_slice(&fs::read(directory.join(previous).join("snapshot.json"))?)?;
+            if manifest.vault_root != vault_root {
+                return Err(invalid("index belongs to another Vault"));
+            }
+        }
+        let _ = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("READERS.lock"))?;
 
         let generation = format!(
             "generation-{}-{}-{}",
@@ -138,13 +176,8 @@ impl SearchIndex {
                 .as_nanos(),
             NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
         );
-        let path = self.directory.join(&generation);
-        fs::create_dir(&path)?;
-        let mut pending = PendingGeneration {
-            path: path.clone(),
-            pointer: self.directory.join(format!("CURRENT-{generation}.tmp")),
-            published: false,
-        };
+        let mut pending = prepare_generation(&directory, &generation)?;
+        let path = &pending.path;
         let fields = Fields::new();
         let index = Index::create_in_dir(&path, fields.schema.clone())?;
         register_analyzer(&index);
@@ -175,8 +208,16 @@ impl SearchIndex {
         if reader.searcher().num_docs() != chunks.len() as u64 {
             return Err(invalid("built index has an unexpected document count"));
         }
+        drop(reader);
+        drop(metadata);
+        drop(index);
+        #[cfg(unix)]
+        File::open(&path)?.sync_all()?;
         // The private hook allows deterministic failure and concurrency regressions.
         after_build()?;
+        // Readers finish before publication and cleanup; the expensive build stays concurrent.
+        let access_lock = open_index_lock(&directory)?;
+        FileExt::lock_exclusive(&access_lock)?;
         let snapshot = store.read_snapshot()?;
         if snapshot.vault_root != vault_root || snapshot.fingerprint != fingerprint {
             return Err(invalid("SQLite changed during rebuild; run rebuild again"));
@@ -189,8 +230,24 @@ impl SearchIndex {
         writeln!(pointer, "{generation}")?;
         pointer.sync_all()?;
         drop(pointer);
-        fs::rename(&pending.pointer, self.directory.join("CURRENT"))?;
+        fs::rename(&pending.pointer, directory.join("CURRENT"))?;
         pending.published = true;
+        drop(snapshot);
+        // Only remove the directory that CURRENT pointed to before this rebuild.
+        // Historical directories and crash leftovers are never scanned or retried.
+        let cleanup = (|| -> io::Result<()> {
+            sync_directory(&directory)?;
+            if let Some(previous) = &previous {
+                fs::remove_dir_all(directory.join(previous))?;
+            }
+            Ok(())
+        })();
+        cleanup.map_err(|error| {
+            invalid(format!(
+                "index {generation} was published, but old index removal failed: {error}; inspect {} and remove leftover directories manually",
+                directory.display()
+            ))
+        })?;
         Ok(RebuildSummary {
             generation,
             indexed_chunks: chunks.len(),
@@ -205,19 +262,30 @@ impl SearchIndex {
         limit: usize,
         requested: &[PathBuf],
     ) -> Result<Vec<SearchHit>> {
+        self.search_with_hook(store, input, limit, requested, || Ok(()))
+    }
+
+    fn search_with_hook(
+        &self,
+        store: &mut SqliteStore,
+        input: &str,
+        limit: usize,
+        requested: &[PathBuf],
+        after_lock: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<SearchHit>> {
         if !(1..=50).contains(&limit) {
             return Err(invalid("limit must be between 1 and 50"));
         }
         if input.trim().is_empty() {
             return Err(invalid("query must contain searchable terms"));
         }
-        let generation = fs::read_to_string(self.directory.join("CURRENT"))
-            .map_err(|e| invalid(format!("cannot read CURRENT; run rebuild first: {e}")))?;
-        let generation = generation.trim();
-        if !valid_generation(generation) {
-            return Err(invalid("invalid CURRENT generation name"));
-        }
-        let directory = self.directory.join(generation);
+        // Hold this lock until the reader, searcher, and SQLite snapshot have been dropped.
+        let access_lock = open_index_lock(&self.directory)?;
+        FileExt::lock_shared(&access_lock)?;
+        after_lock()?;
+        let generation = current_generation(&self.directory)?
+            .ok_or_else(|| invalid("missing CURRENT; run rebuild first"))?;
+        let directory = self.directory.join(&generation);
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(directory.join("snapshot.json"))?)?;
         if manifest.version != INDEX_VERSION
@@ -279,7 +347,10 @@ impl SearchIndex {
                     })
                     .collect(),
             );
-            query = Box::new(BooleanQuery::intersection(vec![query, Box::new(filter)]));
+            query = Box::new(BooleanQuery::intersection(vec![
+                query,
+                Box::new(ConstScoreQuery::new(Box::new(filter), 0.0)),
+            ]));
         }
         let by_id: HashMap<_, _> = snapshot
             .chunks
@@ -491,6 +562,74 @@ struct PendingGeneration {
     pointer: PathBuf,
     published: bool,
 }
+
+fn prepare_generation(directory: &Path, generation: &str) -> Result<PendingGeneration> {
+    let path = directory.join(generation);
+    fs::create_dir(&path)?;
+    Ok(PendingGeneration {
+        pointer: path.join("CURRENT.tmp"),
+        path,
+        published: false,
+    })
+}
+
+fn current_generation(directory: &Path) -> Result<Option<String>> {
+    let current = match fs::read_to_string(directory.join("CURRENT")) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let name = current.trim();
+    if !valid_generation(name) {
+        return Err(invalid("invalid CURRENT generation name"));
+    }
+    if !fs::symlink_metadata(directory.join(name))?
+        .file_type()
+        .is_dir()
+    {
+        return Err(invalid("current generation must be a regular directory"));
+    }
+    Ok(Some(name.to_owned()))
+}
+
+// Never remove this file: replacing it would let processes lock different file identities.
+fn open_index_lock(directory: &Path) -> io::Result<File> {
+    File::open(directory.join("READERS.lock"))
+}
+
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+// Resolve symlink ancestors before appending missing components. No directory is created here.
+fn resolve_index_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            other => {
+                resolved.push(other.as_os_str());
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => resolved = fs::canonicalize(&resolved)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 impl Drop for PendingGeneration {
     fn drop(&mut self) {
         if !self.published {
@@ -515,6 +654,7 @@ fn invalid(message: impl Into<String>) -> SearchError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
     struct Fixture {
         root: PathBuf,
         vault: PathBuf,
@@ -549,6 +689,233 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn rebuild_replaces_previous_index_without_collecting_leftovers() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        index.rebuild(&mut store).unwrap();
+        assert!(!index.directory.join("INDEX_STATE.json").exists());
+        let abandoned = index.directory.join("generation-abandoned");
+        fs::create_dir(&abandoned).unwrap();
+        fs::write(abandoned.join("partial-index"), "partial").unwrap();
+        // Legacy bookkeeping is ignored, including damaged records.
+        fs::write(index.directory.join("INDEX_STATE.json"), "{broken").unwrap();
+        for _ in 0..3 {
+            let previous = current_generation(&index.directory).unwrap().unwrap();
+            let summary = index.rebuild(&mut store).unwrap();
+            assert!(!index.directory.join(previous).exists());
+            assert!(index.directory.join(&summary.generation).is_dir());
+            assert!(
+                !index
+                    .directory
+                    .join(&summary.generation)
+                    .join(".fastervault-generation")
+                    .exists()
+            );
+            assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
+        }
+        assert_eq!(
+            fs::read_to_string(abandoned.join("partial-index")).unwrap(),
+            "partial"
+        );
+        assert_eq!(
+            fs::read_to_string(index.directory.join("INDEX_STATE.json")).unwrap(),
+            "{broken"
+        );
+    }
+
+    #[test]
+    fn publication_and_cleanup_wait_until_search_finishes() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        let old = index.rebuild(&mut store).unwrap().generation;
+        let timeout = Duration::from_secs(10);
+        let (reading_tx, reading_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let (built_tx, built_rx) = mpsc::channel();
+        let (published_tx, published_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let reader_index = &index;
+            let db_path = &f.db;
+            let search = scope.spawn(move || {
+                let mut reader = SqliteStore::open_existing(db_path).unwrap();
+                reader_index.search_with_hook(&mut reader, "alpha", 5, &[], || {
+                    reading_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(timeout).unwrap();
+                    Ok(())
+                })
+            });
+            reading_rx.recv_timeout(timeout).unwrap();
+            let probe = open_index_lock(&index.directory).unwrap();
+            assert!(FileExt::try_lock_exclusive(&probe).is_err());
+            let rebuild = scope.spawn(|| {
+                let mut reader = SqliteStore::open_existing(&f.db).unwrap();
+                let result = index.rebuild_with_hook(&mut reader, || {
+                    built_tx.send(()).unwrap();
+                    Ok(())
+                });
+                published_tx.send(()).unwrap();
+                result
+            });
+            built_rx.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                published_rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(
+                fs::read_to_string(index.directory.join("CURRENT"))
+                    .unwrap()
+                    .trim(),
+                old
+            );
+            assert!(index.directory.join(&old).exists());
+            finish_tx.send(()).unwrap();
+            assert_eq!(search.join().unwrap().unwrap().len(), 1);
+            published_rx.recv_timeout(timeout).unwrap();
+            let summary = rebuild.join().unwrap().unwrap();
+            assert_ne!(summary.generation, old);
+            assert!(!index.directory.join(&old).exists());
+            assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn failed_search_releases_reader_lock() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        index.rebuild(&mut store).unwrap();
+        assert!(index.search(&mut store, "unknown:alpha", 5, &[]).is_err());
+        let lock = open_index_lock(&index.directory).unwrap();
+        FileExt::try_lock_exclusive(&lock).unwrap();
+        drop(lock);
+        index.rebuild(&mut store).unwrap();
+    }
+
+    #[test]
+    fn invalid_current_is_rejected_before_building_or_deleting() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        let old = index.rebuild(&mut store).unwrap().generation;
+        for name in ["../outside", "generation-missing", ""] {
+            fs::write(index.directory.join("CURRENT"), name).unwrap();
+            assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+            assert!(index.rebuild(&mut store).is_err());
+            assert!(index.directory.join(&old).exists());
+        }
+        fs::write(index.directory.join("CURRENT"), &old).unwrap();
+        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn build_directory_collision_preserves_existing_data() {
+        let f = Fixture::new();
+        let index = f.index();
+        let path = index.directory.join("generation-collision");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("keep"), "keep").unwrap();
+        assert!(prepare_generation(&index.directory, "generation-collision").is_err());
+        assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn rebuilding_snapshot_does_not_require_vault_to_still_exist() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        fs::remove_dir_all(&f.vault).unwrap();
+        let index = f.index();
+        index.rebuild(&mut store).unwrap();
+        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_index_paths_and_symlink_current_are_rejected() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let alias = f.root.join("alias");
+        std::os::unix::fs::symlink(&f.vault, &alias).unwrap();
+        assert!(
+            SearchIndex::new(&alias.join("index"))
+                .rebuild(&mut store)
+                .is_err()
+        );
+        assert!(!f.vault.join("index").exists());
+        let index = f.index();
+        let old = index.rebuild(&mut store).unwrap().generation;
+        std::os::unix::fs::symlink(&f.vault, index.directory.join("generation-alias")).unwrap();
+        fs::write(index.directory.join("CURRENT"), "generation-alias").unwrap();
+        assert!(index.rebuild(&mut store).is_err());
+        assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+        assert!(index.directory.join(old).exists());
+        assert_eq!(
+            fs::read_to_string(f.vault.join("note.md")).unwrap(),
+            "alpha"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_search_never_creates_coordination_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        index.rebuild(&mut store).unwrap();
+        let current = fs::read(index.directory.join("CURRENT")).unwrap();
+        fs::set_permissions(&index.directory, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = index.search(&mut store, "alpha", 5, &[]);
+        fs::set_permissions(&index.directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(fs::read(index.directory.join("CURRENT")).unwrap(), current);
+        fs::remove_file(index.directory.join("READERS.lock")).unwrap();
+        assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+        assert!(!index.directory.join("READERS.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_failure_keeps_new_index_and_is_not_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        let old = index.rebuild(&mut store).unwrap().generation;
+        let blocked = index.directory.join(&old);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = index.rebuild(&mut store);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("was published"), "{error}");
+        assert!(error.contains("old index removal failed"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        let current = current_generation(&index.directory).unwrap().unwrap();
+        assert_ne!(current, old);
+        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
+        index.rebuild(&mut store).unwrap();
+        assert!(!index.directory.join(current).exists());
+        assert!(blocked.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_generation_symlinks() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        index.rebuild(&mut store).unwrap();
+        let outside = f.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside, index.directory.join("generation-alias")).unwrap();
+        index.rebuild(&mut store).unwrap();
+        assert_eq!(fs::read_to_string(outside.join("keep")).unwrap(), "keep");
+        assert!(index.directory.join("generation-alias").is_symlink());
     }
 
     #[test]
@@ -614,5 +981,7 @@ mod tests {
         );
         assert!(!index.directory.join("CURRENT").exists());
         assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+        index.rebuild(&mut store).unwrap();
+        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
     }
 }

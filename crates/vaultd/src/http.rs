@@ -2,12 +2,6 @@ use axum::{Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use vault_core::ServiceStatus;
 
-/// Shared service state used by the HTTP handlers.
-#[derive(Debug, Clone)]
-struct AppState {
-    status: ServiceStatus,
-}
-
 /// Response body returned by GET /health.
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -16,12 +10,10 @@ struct HealthResponse {
 
 /// Builds the HTTP router.
 pub(crate) fn build_router(status: ServiceStatus) -> Router {
-    let state = AppState { status };
-
     Router::new()
         .route("/health", get(health))
         .route("/v1/status", get(service_status))
-        .with_state(state)
+        .with_state(status)
 }
 
 /// Checks whether the HTTP service can respond.
@@ -30,8 +22,8 @@ async fn health() -> Json<HealthResponse> {
 }
 
 /// Returns the status snapshot created when the daemon starts.
-async fn service_status(State(state): State<AppState>) -> Json<ServiceStatus> {
-    Json(state.status)
+async fn service_status(State(status): State<ServiceStatus>) -> Json<ServiceStatus> {
+    Json(status)
 }
 
 #[cfg(test)]
