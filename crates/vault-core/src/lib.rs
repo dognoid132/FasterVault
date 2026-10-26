@@ -57,3 +57,53 @@ pub struct RebuildSummary {
     pub indexed_chunks: usize,
     pub snapshot: String,
 }
+
+/// Files to import into the daemon's configured Vault.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexRequest {
+    pub vault_path: std::path::PathBuf,
+    #[serde(default)]
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// Keyword query over the stored snapshot, optionally restricted to exact paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    pub vault_path: std::path::PathBuf,
+    pub query: String,
+    #[serde(default)]
+    pub files: Vec<std::path::PathBuf>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+fn default_search_limit() -> usize {
+    5
+}
+
+/// Both phases must succeed before an index request returns this response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexResponse {
+    pub import: ImportSummary,
+    pub rebuild: RebuildSummary,
+}
+
+/// Stable error categories shared by the HTTP client and daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidRequest,
+    VaultMismatch,
+    IndexBusy,
+    IndexMissing,
+    IndexStale,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub code: ErrorCode,
+    pub message: String,
+}

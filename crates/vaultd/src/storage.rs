@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use vault_core::{ImportSummary, NoteChunk, StoredChunk};
@@ -52,6 +53,8 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
     Invalid(String),
+    ImportBusy(PathBuf),
+    NotImported,
 }
 
 impl fmt::Display for StoreError {
@@ -61,6 +64,12 @@ impl fmt::Display for StoreError {
             Self::Sqlite(error) => write!(f, "SQLite: {error}"),
             Self::Json(error) => write!(f, "snapshot serialization: {error}"),
             Self::Invalid(message) => write!(f, "{message}"),
+            Self::NotImported => write!(f, "database has no imported Vault; run import first"),
+            Self::ImportBusy(path) => write!(
+                f,
+                "import is busy for {}; retry after the current import finishes",
+                path.display()
+            ),
         }
     }
 }
@@ -71,7 +80,7 @@ impl Error for StoreError {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::Invalid(_) => None,
+            Self::Invalid(_) | Self::ImportBusy(_) | Self::NotImported => None,
         }
     }
 }
@@ -106,9 +115,31 @@ pub(crate) struct ReadSnapshot<'a> {
 /// Synchronous snapshot storage for one Vault, independent of CLI and HTTP.
 pub struct SqliteStore {
     connection: Connection,
+    database_path: PathBuf,
+    writable: bool,
 }
 
 impl SqliteStore {
+    pub(crate) fn check_vault(&self, root: &Path) -> Result<()> {
+        let bound: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT vault_root FROM metadata WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(bound) = bound
+            && Path::new(&bound) != root
+        {
+            return Err(StoreError::Invalid(format!(
+                "database belongs to Vault '{bound}', not '{}'",
+                root.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_snapshot(&mut self) -> Result<ReadSnapshot<'_>> {
         let transaction = self.connection.transaction()?;
         let vault_root: String = transaction
@@ -118,9 +149,7 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?
-            .ok_or_else(|| {
-                StoreError::Invalid("database has no imported Vault; run import first".into())
-            })?;
+            .ok_or_else(|| StoreError::NotImported)?;
         let file_metadata = transaction
             .prepare(
                 "SELECT file_id, file_path, content_hash, revision FROM files ORDER BY file_path",
@@ -167,14 +196,15 @@ impl SqliteStore {
                 )
             })?;
         }
-        let mut connection = Connection::open(path)?;
+        let database_path = database_path(path, true)?;
+        let mut connection = Connection::open(&database_path)?;
         configure(&connection)?;
         // Serialize initialization with other writers; never repair an unknown database.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             let tables: i64 = transaction.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+                "SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'",
                 [],
                 |row| row.get(0),
             )?;
@@ -189,21 +219,46 @@ impl SqliteStore {
         }
         validate_schema(&transaction)?;
         transaction.commit()?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            database_path,
+            writable: true,
+        })
     }
 
     /// Opens an existing snapshot without creating or changing its schema.
     pub fn open_existing(path: &Path) -> Result<Self> {
         validate_database_path(path)?;
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let database_path = database_path(path, false)?;
+        let connection =
+            Connection::open_with_flags(&database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         configure(&connection)?;
         validate_schema(&connection)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            database_path,
+            writable: false,
+        })
     }
 
     /// Prepares every selected source before atomically importing the batch.
     /// An empty selection performs full synchronization, including deletions.
     pub fn import(&mut self, root: &Path, requested: &[PathBuf]) -> Result<ImportSummary> {
+        self.import_with_hook(root, requested, || {})
+    }
+
+    fn import_with_hook(
+        &mut self,
+        root: &Path,
+        requested: &[PathBuf],
+        after_prepare: impl FnOnce(),
+    ) -> Result<ImportSummary> {
+        if !self.writable {
+            return Err(StoreError::Invalid(
+                "cannot import through a read-only connection".into(),
+            ));
+        }
+        let _guard = try_import_lock(&self.database_path)?;
         let vault = VaultFiles::new(root)?;
         let root = path_text(vault.root())?.to_owned();
         let documents = prepare_documents(&vault, requested)?
@@ -213,6 +268,7 @@ impl SqliteStore {
                 (document, hash)
             })
             .collect::<Vec<_>>();
+        after_prepare();
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -286,6 +342,59 @@ impl SqliteStore {
             )
             .optional()?
             .ok_or_else(|| StoreError::Invalid(format!("chunk ID {chunk_id} not found")))
+    }
+}
+
+fn database_path(path: &Path, writable: bool) -> Result<PathBuf> {
+    let resolved = match fs::symlink_metadata(path) {
+        Ok(_) => fs::canonicalize(path)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && writable => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            fs::canonicalize(parent)?.join(
+                path.file_name()
+                    .ok_or_else(|| StoreError::Invalid("database path needs a file name".into()))?,
+            )
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if let Ok(metadata) = fs::metadata(&resolved)
+        && !metadata.is_file()
+    {
+        return Err(StoreError::Invalid(
+            "database path must be a regular file".into(),
+        ));
+    }
+    #[cfg(unix)]
+    if writable && let Ok(metadata) = fs::metadata(&resolved) {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(StoreError::Invalid(
+                "writable databases must not have hard links".into(),
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
+// The stable sidecar is never deleted: all connections must lock the same file identity.
+fn try_import_lock(path: &Path) -> Result<fs::File> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".import.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(name))?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(file),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Err(StoreError::ImportBusy(path.to_path_buf()))
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -436,4 +545,160 @@ fn validate_database_path(path: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Fixture {
+        root: PathBuf,
+        vault: PathBuf,
+        db: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "fastervault-import-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let vault = root.join("vault");
+            fs::create_dir_all(&vault).unwrap();
+            fs::write(vault.join("note.md"), "version 1").unwrap();
+            Self {
+                db: root.join("metadata.sqlite"),
+                root,
+                vault,
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn paused_old_import_rejects_new_import_and_retry_keeps_new_text() {
+        let f = Fixture::new();
+        let mut a = SqliteStore::open(&f.db).unwrap();
+        a.import(&f.vault, &[]).unwrap();
+        let mut b = SqliteStore::open(&f.db).unwrap();
+        // A captures version 2; a later request sees version 3 on disk.
+        fs::write(f.vault.join("note.md"), "version 2").unwrap();
+        let before = b.list().unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        thread::scope(|scope| {
+            let vault = &f.vault;
+            let first = scope.spawn(move || {
+                a.import_with_hook(vault, &[], || {
+                    ready_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(timeout).unwrap();
+                })
+            });
+            ready_rx.recv_timeout(timeout).unwrap();
+            fs::write(f.vault.join("note.md"), "version 3").unwrap();
+            let rejected = b.import(&f.vault, &[]);
+            let unchanged = b.list().unwrap();
+            // Release A even if an assertion fails, so a regression cannot hang this test.
+            finish_tx.send(()).unwrap();
+            let first_result = first.join().unwrap();
+            assert!(matches!(rejected, Err(StoreError::ImportBusy(_))));
+            assert_eq!(unchanged, before);
+            assert_eq!(first_result.unwrap().updated, 1);
+        });
+        assert_eq!(b.list().unwrap()[0].chunk.text, "version 2");
+        assert_eq!(b.import(&f.vault, &[]).unwrap().updated, 1);
+        let final_chunks = b.list().unwrap();
+        assert_eq!(final_chunks[0].chunk.text, "version 3");
+        assert_eq!(final_chunks[0].revision, before[0].revision + 2);
+    }
+
+    #[test]
+    fn import_errors_release_lock_and_readonly_does_not_create_it() {
+        let f = Fixture::new();
+        let mut store = SqliteStore::open(&f.db).unwrap();
+        assert!(
+            store
+                .import(&f.vault, &[PathBuf::from("missing.md")])
+                .is_err()
+        );
+        store.import(&f.vault, &[]).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER fail_update BEFORE UPDATE ON files BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+        fs::write(f.vault.join("note.md"), "new").unwrap();
+        assert!(store.import(&f.vault, &[]).is_err());
+        let guard = try_import_lock(&store.database_path).unwrap();
+        drop(guard);
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_update")
+            .unwrap();
+        store.import(&f.vault, &[]).unwrap();
+        let mut name = store.database_path.as_os_str().to_os_string();
+        name.push(".import.lock");
+        let sidecar = PathBuf::from(name);
+        drop(store);
+        // Test fixture only: remove an unlocked sidecar to prove reads never create one.
+        fs::remove_file(&sidecar).unwrap();
+        let mut reader = SqliteStore::open_existing(&f.db).unwrap();
+        let chunks = reader.list().unwrap();
+        reader.get(chunks[0].chunk_id).unwrap();
+        assert!(reader.import(&f.vault, &[]).is_err());
+        assert!(!sidecar.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_share_lock_hardlinks_are_rejected_and_other_databases_are_independent() {
+        let f = Fixture::new();
+        let mut a = SqliteStore::open(&f.db).unwrap();
+        a.import(&f.vault, &[]).unwrap();
+        let alias = f.root.join("alias.sqlite");
+        std::os::unix::fs::symlink(&f.db, &alias).unwrap();
+        let mut b = SqliteStore::open(&alias).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        relative.push(f.db.strip_prefix("/").unwrap());
+        let guard = try_import_lock(&a.database_path).unwrap();
+        assert!(matches!(
+            b.import(&f.vault, &[]),
+            Err(StoreError::ImportBusy(_))
+        ));
+        for path in [&relative, &alias] {
+            let mut connection = SqliteStore::open(path).unwrap();
+            assert!(matches!(
+                connection.import(&f.vault, &[]),
+                Err(StoreError::ImportBusy(_))
+            ));
+        }
+        SqliteStore::open(&f.root.join("other.sqlite"))
+            .unwrap()
+            .import(&f.vault, &[])
+            .unwrap();
+        drop(guard);
+        b.import(&f.vault, &[]).unwrap();
+        let hardlink = f.root.join("hardlink.sqlite");
+        fs::hard_link(&f.db, &hardlink).unwrap();
+        assert!(
+            matches!(SqliteStore::open(&f.db), Err(StoreError::Invalid(message)) if message.contains("hard links"))
+        );
+        assert!(SqliteStore::open(&hardlink).is_err());
+        assert!(SqliteStore::open_existing(&hardlink).is_ok());
+    }
 }

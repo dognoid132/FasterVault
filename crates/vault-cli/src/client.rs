@@ -1,8 +1,12 @@
-use reqwest::{Client, StatusCode, redirect::Policy};
+use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
+use serde::de::DeserializeOwned;
 use std::{error::Error, fmt, net::SocketAddr, time::Duration};
-use vault_core::ServiceStatus;
+use vault_core::{
+    ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const INDEX_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(crate) struct DaemonClient {
     http: Client,
@@ -12,22 +16,34 @@ pub(crate) struct DaemonClient {
 #[derive(Debug)]
 pub(crate) enum ClientError {
     Build(reqwest::Error),
-    Timeout(reqwest::Error),
+    Timeout {
+        error: reqwest::Error,
+        operation: &'static str,
+        timeout: Duration,
+    },
     Connection(reqwest::Error),
-    Http(StatusCode),
-    InvalidJson(reqwest::Error),
+    Http(StatusCode, Option<ErrorResponse>),
+    InvalidJson(reqwest::Error, &'static str),
     Request(reqwest::Error),
 }
 
 impl ClientError {
-    fn from_request(error: reqwest::Error) -> Self {
-        // A connection timeout must be reported as a timeout.
+    fn from_request(error: reqwest::Error, operation: &'static str, timeout: Duration) -> Self {
         if error.is_timeout() {
-            Self::Timeout(error)
+            let (operation, timeout) = if error.is_connect() {
+                ("connect", REQUEST_TIMEOUT)
+            } else {
+                (operation, timeout)
+            };
+            Self::Timeout {
+                error,
+                operation,
+                timeout,
+            }
         } else if error.is_connect() {
             Self::Connection(error)
         } else if error.is_decode() {
-            Self::InvalidJson(error)
+            Self::InvalidJson(error, operation)
         } else {
             Self::Request(error)
         }
@@ -35,23 +51,40 @@ impl ClientError {
 }
 
 impl fmt::Display for ClientError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Build(error) => write!(formatter, "cannot create HTTP client: {error}"),
-            Self::Timeout(_) => write!(
-                formatter,
-                "vaultd did not respond within {} seconds",
-                REQUEST_TIMEOUT.as_secs()
-            ),
+            Self::Build(error) => write!(f, "cannot create HTTP client: {error}"),
+            Self::Timeout {
+                operation, timeout, ..
+            } => {
+                write!(
+                    f,
+                    "vaultd did not respond within {} seconds",
+                    timeout.as_secs()
+                )?;
+                if *operation == "index" {
+                    write!(
+                        f,
+                        "; server-side indexing may still be running; check status before retrying"
+                    )?;
+                }
+                Ok(())
+            }
             Self::Connection(error) => write!(
-                formatter,
+                f,
                 "cannot connect to vaultd; start vaultd and check --server: {error}"
             ),
-            Self::Http(status) => write!(formatter, "vaultd returned HTTP {status}"),
-            Self::InvalidJson(error) => {
-                write!(formatter, "invalid status response from vaultd: {error}")
+            Self::Http(status, body) => {
+                write!(f, "vaultd returned HTTP {status}")?;
+                if let Some(body) = body {
+                    write!(f, ": {}", body.message)?;
+                }
+                Ok(())
             }
-            Self::Request(error) => write!(formatter, "request to vaultd failed: {error}"),
+            Self::InvalidJson(error, operation) => {
+                write!(f, "invalid {operation} response from vaultd: {error}")
+            }
+            Self::Request(error) => write!(f, "request to vaultd failed: {error}"),
         }
     }
 }
@@ -60,11 +93,11 @@ impl Error for ClientError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Build(error)
-            | Self::Timeout(error)
+            | Self::Timeout { error, .. }
             | Self::Connection(error)
-            | Self::InvalidJson(error)
+            | Self::InvalidJson(error, _)
             | Self::Request(error) => Some(error),
-            Self::Http(_) => None,
+            Self::Http(_, _) => None,
         }
     }
 }
@@ -72,12 +105,12 @@ impl Error for ClientError {
 impl DaemonClient {
     pub(crate) fn new(server: SocketAddr) -> Result<Self, ClientError> {
         let http = Client::builder()
+            .connect_timeout(REQUEST_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .no_proxy()
             .redirect(Policy::none())
             .build()
             .map_err(ClientError::Build)?;
-
         Ok(Self {
             http,
             base_url: format!("http://{server}"),
@@ -85,21 +118,62 @@ impl DaemonClient {
     }
 
     pub(crate) async fn get_status(&self) -> Result<ServiceStatus, ClientError> {
-        let response = self
-            .http
-            .get(format!("{}/v1/status", self.base_url))
+        self.send(
+            self.http.get(format!("{}/v1/status", self.base_url)),
+            "status",
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn index(&self, request: &IndexRequest) -> Result<IndexResponse, ClientError> {
+        self.send(
+            self.http
+                .post(format!("{}/v1/index", self.base_url))
+                .json(request),
+            "index",
+            INDEX_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(crate) async fn search(
+        &self,
+        request: &SearchRequest,
+    ) -> Result<Vec<SearchHit>, ClientError> {
+        self.send(
+            self.http
+                .post(format!("{}/v1/search", self.base_url))
+                .json(request),
+            "search",
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        operation: &'static str,
+        timeout: Duration,
+    ) -> Result<T, ClientError> {
+        let response = request
+            .timeout(timeout)
             .send()
             .await
-            .map_err(ClientError::from_request)?;
-
+            .map_err(|error| ClientError::from_request(error, operation, timeout))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(ClientError::Http(status));
+            let body = match response.json::<ErrorResponse>().await {
+                Ok(body) => Some(body),
+                Err(error) if error.is_decode() => None,
+                Err(error) => return Err(ClientError::from_request(error, operation, timeout)),
+            };
+            return Err(ClientError::Http(status, body));
         }
-
         response
-            .json::<ServiceStatus>()
+            .json()
             .await
-            .map_err(ClientError::from_request)
+            .map_err(|error| ClientError::from_request(error, operation, timeout))
     }
 }

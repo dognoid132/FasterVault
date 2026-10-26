@@ -13,17 +13,24 @@ pub enum Commands {
 
 #[derive(Args, Debug)]
 pub struct IndexArgs {
+    /// Address of the local vaultd service.
+    #[arg(long, default_value = "127.0.0.1:7878", value_name = "IP:PORT")]
+    pub server: SocketAddr,
+
     #[arg(long)]
-    pub rebuild: bool,
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct SearchArgs {
     pub search: String,
 
-    // filter by tags
-    #[arg(long)]
-    pub tag: Option<String>,
+    /// Address of the local vaultd service.
+    #[arg(long, default_value = "127.0.0.1:7878", value_name = "IP:PORT")]
+    pub server: SocketAddr,
+
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=50))]
+    pub limit: u8,
 
     #[arg(long)]
     pub json: bool,

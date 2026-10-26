@@ -1,2 +1,3 @@
 vault_path = "./fixtures/vault"
+data_dir = "./.fastervault"
 listen_addr = "127.0.0.1:7878"
