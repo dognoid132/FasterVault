@@ -65,8 +65,8 @@ cargo fmt --all -- --check
 
 `SqliteStore` saves complete UTF-8 file snapshots, content hashes, revisions,
 and W03 source chunks. A database belongs to one canonical Vault root. The
-synchronous library is reusable by later indexing code and is not wired into
-HTTP handlers or the formal `vault` CLI. `index_ready` remains `false`.
+synchronous library is used by the W06 daemon integration below. The examples
+remain available for independent storage inspection.
 
 Run from the repository root, keeping the database outside the Vault:
 
@@ -134,9 +134,8 @@ git diff --check
 
 The search library and `search_vault` example build a persistent Tantivy index
 from the existing SQLite snapshot. SQLite remains the source of original text,
-paths, revisions, and byte/line positions. Formal CLI and HTTP integration is
-scheduled for W06; `vault index/search` remain placeholders and daemon
-`index_ready` remains `false`. Tags are planned but not implemented in W05.
+paths, revisions, and byte/line positions. W06 connects these capabilities to
+the daemon, HTTP and formal CLI; see the next section. Tags remain future work.
 
 Run from the repository root:
 
@@ -182,32 +181,22 @@ query; its cost is included in the baseline rather than hidden.
 
 Rebuild creates an independent `generation-*` directory, commits and validates
 it, checks the SQLite snapshot again, then atomically replaces `CURRENT`.
-A rebuild lock rejects competing rebuilds. Searches hold a shared `READERS.lock`
-from before reading `CURRENT` until their readers have closed. Publication takes
-the exclusive lock, waits for those searches, then switches `CURRENT` and deletes
-only the directory that CURRENT previously selected. Building the new index does
-not block searches; publication and old-directory removal briefly do. Lock files
-are permanent coordination files and must not be removed while processes run.
-On Unix, directory entries are synced before the old index is removed.
+A rebuild lock rejects competing rebuilds; searches hold shared `READERS.lock`
+while using the current generation. Publication takes the exclusive reader lock,
+waits for those searches, switches CURRENT and cleans up registered old generations.
+The working tree's existing registration/receipt cleanup protocol is retained:
+INDEX_STATE.json records managed generations, and recursive cleanup verifies the
+directory's matching receipt. Unknown directories are left untouched. Missing or
+corrupt cleanup bookkeeping does not prevent searching a valid CURRENT index,
+but can prevent rebuild; readiness therefore does not depend on that bookkeeping.
 
-The index root is program-owned: do not put user files inside it or manually
-replace internal directories. There is no generation registry or ownership receipt.
-Normal failures before publication clean up the unpublished build and preserve
-CURRENT. Process crashes can leave directories that require manual cleanup.
-If old-directory removal fails after publication, the command reports that the
-new index was published and old data must be removed manually. The new index
-remains searchable. Later rebuilds do not retry removing that leftover, scan
-historical generations, or recover abandoned builds.
-
-The root must be outside the Vault, including through symlinks. An existing CURRENT
-must select a regular generation directory whose snapshot metadata binds it to the
-same Vault. With no CURRENT, only a new/empty root or one containing coordination
-files is accepted; other nonempty directories need manual cleanup or a fresh path.
-Existing CURRENT-based indexes remain usable; legacy INDEX_STATE.json and receipt
-files are ignored, and unselected directories are not collected. Search reads
-CURRENT, the current generation metadata, and the existing reader lock. Version,
-Vault, snapshot, document count, and hit revision checks remain in place; search
-never initializes or repairs the index.
+The index root must be outside the Vault, including through symlinks. New roots
+must be empty; unknown nonempty roots are rejected. Search only reads existing
+CURRENT, Manifest and reader coordination files; it never initializes or repairs
+them. Version, Vault, fingerprint, schema, document count and hit revision checks
+remain in place. Directory entries are synced before obsolete data is removed.
+If post-publication cleanup fails, the command reports that the new index was
+published and cleanup needs a retry; it never deletes the new CURRENT target.
 
 For development databases that contain positions from before the CR fix,
 import into a fresh database and rebuild the index. Same-hash imports skip
@@ -233,3 +222,103 @@ The cross-process tests use Cargo-built example binaries; run the full workspace
 suite or build `cargo build -p vaultd --examples` before selecting a single
 integration test with `--test`. Baseline details are in `docs/search-baseline.md`.
 AI-generated tests and measurements do not count toward the weekly 25 hours.
+
+
+## W06: daemon-backed index and Fast Search
+
+The formal CLI now calls the configured single-Vault daemon over local HTTP.
+`service.rs` owns the configured paths and coordinates index/search/status;
+HTTP handlers translate requests, while blocking tasks open their own SQLite
+connections and reuse the existing storage/search implementations.
+
+From the repository root, start the daemon in one terminal:
+
+```bash
+cargo run -p vaultd -- --config config/example.toml
+```
+
+The example configuration uses `vault_path = "./fixtures/vault"`,
+`data_dir = "./.fastervault"`, and `listen_addr = "127.0.0.1:7878"`.
+`data_dir` defaults to `.fastervault` when omitted. Relative paths are based on
+the daemon startup directory, not the TOML location. The SQLite file is
+`data_dir/metadata.sqlite`; the index root is `data_dir/tantivy/`. All actual
+paths, including symlink targets, must stay outside the Vault. Persistent data
+is ignored by Git. SQLite or published-index corruption/incompatibility prevents
+startup before listening. Missing or stale indexes allow startup with readiness
+false; an expired fingerprint does not hide a physically corrupt index.
+
+In another terminal:
+
+```bash
+cargo run -p vault-cli -- index --vault fixtures/vault --json
+cargo run -p vault-cli -- search "CancellationToken" --vault fixtures/vault --json
+cargo run -p vault-cli -- search "任务取消" --vault fixtures/vault --files week03/sections.md
+cargo run -p vault-cli -- status --json
+```
+
+Use `--server 127.0.0.1:PORT` on index/search/status for another loopback port.
+Index/search default their Vault to the CLI working directory; an explicit
+`--vault` must match the daemon's canonical Vault, and never changes its config.
+Status without `--vault` keeps its existing behavior: query the connected daemon.
+Relative `--files` are rooted at the selected Vault; absolute paths inside that
+Vault are accepted and converted to snapshot-relative paths. Index validates
+current disk files. Search selects exact saved paths without requiring the note
+or its parent directory to still exist; current symlink changes do not redirect
+saved relative paths. An unknown saved path fails, without falling back to a
+whole-Vault query. Repeat `--files` for multiple notes; duplicates are removed.
+
+Index imports the full Vault when files are omitted, including deletion sync.
+A scoped index imports only selected files, preserves unselected records, then
+rebuilds the complete Tantivy index from SQLite. Search accepts `--limit 1..50`
+(default 5); `--json` returns the existing SearchHit array, including original
+text, relative path, title, byte/line positions, revision and score. Text output
+shows sources and text; no-match JSON is `[]`. Unsupported `index --rebuild`
+and `search --tag` are explicitly rejected rather than ignored.
+
+The HTTP contract is:
+
+| Endpoint | Request | Response |
+| --- | --- | --- |
+| GET /health | none | `{ "status": "ok" }` |
+| GET /v1/status | none | existing ServiceStatus fields with dynamic index_ready |
+| POST /v1/index | vault_path, optional files | `{ "import": ImportSummary, "rebuild": RebuildSummary }` |
+| POST /v1/search | vault_path, query, optional files/limit | SearchHit array |
+
+POST bodies use a canonical absolute `vault_path` identifying the configured
+Vault and Vault-relative `files` (default `[]`); search limit defaults to 5.
+For example, get the canonical path from status and send:
+
+```json
+{"vault_path":"/absolute/path/to/vault","query":"CancellationToken","files":["week03/sections.md"],"limit":5}
+```
+
+Errors are JSON `{ "code": "...", "message": "..." }`: invalid inputs are 400,
+Vault mismatch or missing/stale index is 409, index busy is 503, internal failures
+are 500. Codes are `invalid_request`, `vault_mismatch`, `index_missing`,
+`index_stale`, `index_busy`, and `internal`. Clients preserve server failure
+messages and phases; errors produce stderr/nonzero exit without success JSON.
+
+Within one daemon, an update holds admission through writable open, import and
+rebuild. Another index or a new search during the update immediately reports
+busy; health and status remain available, with index_ready false. Already-started
+readers retain the library's snapshot/reader protections. Search/status readiness
+checks the actual current index against SQLite instead of caching a permanent
+true value. A disk edit alone does not change the saved snapshot.
+
+Index waits up to 300 seconds; search/status wait 2 seconds. Connection timeout
+is 2 seconds for all operations. An index request timeout or disconnect does not
+cancel already-running blocking work: the daemon keeps admission until that work
+ends. The CLI reports that indexing may still be running and does not retry
+implicitly. Ctrl-C gracefully drains requests and the runtime waits for active
+blocking tasks; no cancellation/recovery queue is introduced.
+
+This remains W06 integration, not final V1 incremental publication. SQLite import
+commits before full Tantivy rebuild. If rebuild fails, the error says import was
+already committed; an old index may be stale and unavailable until a successful
+retry. There is no cross-SQLite/Tantivy/Qdrant transaction, chunk incrementality,
+embedding, watcher, context/ask implementation or LLM call.
+
+Validation uses `cargo test --workspace --locked -- --test-threads=1` plus the
+existing check/fmt/diff commands. The real CLI/daemon integration tests need both
+workspace binaries; for a single-package run, build `cargo build --workspace --locked` first. The test suite covers restart, scoped updates, deletion/rename,
+errors, typed HTTP results, timeouts and canceled-waiter admission ownership.

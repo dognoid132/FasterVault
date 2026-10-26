@@ -132,7 +132,7 @@ fn absolute_and_parent_paths_outside_vault_fail() {
     let vault = VaultFiles::new(&fixture.0).unwrap();
     assert!(
         vault
-            .select(&[path.clone()])
+            .select(std::slice::from_ref(&path))
             .unwrap_err()
             .to_string()
             .contains("outside")

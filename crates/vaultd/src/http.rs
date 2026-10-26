@@ -1,29 +1,91 @@
-use axum::{Json, Router, extract::State, routing::get};
+use axum::{
+    Json, Router,
+    extract::{State, rejection::JsonRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
 use serde::Serialize;
-use vault_core::ServiceStatus;
+use vault_core::{
+    ErrorCode, ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus,
+};
+use vaultd::service::{ServiceError, VaultService};
 
-/// Response body returned by GET /health.
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
 }
 
-/// Builds the HTTP router.
-pub(crate) fn build_router(status: ServiceStatus) -> Router {
+pub(crate) fn build_router(service: VaultService) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/status", get(service_status))
-        .with_state(status)
+        .route("/v1/index", post(index))
+        .route("/v1/search", post(search))
+        .with_state(service)
 }
 
-/// Checks whether the HTTP service can respond.
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-/// Returns the status snapshot created when the daemon starts.
-async fn service_status(State(status): State<ServiceStatus>) -> Json<ServiceStatus> {
-    Json(status)
+async fn service_status(
+    State(service): State<VaultService>,
+) -> Result<Json<ServiceStatus>, HttpError> {
+    Ok(Json(service.status().await?))
+}
+
+async fn index(
+    State(service): State<VaultService>,
+    request: Result<Json<IndexRequest>, JsonRejection>,
+) -> Result<Json<IndexResponse>, HttpError> {
+    let Json(request) = request.map_err(|error| HttpError::bad_request(error.body_text()))?;
+    Ok(Json(service.index(request).await?))
+}
+
+async fn search(
+    State(service): State<VaultService>,
+    request: Result<Json<SearchRequest>, JsonRejection>,
+) -> Result<Json<Vec<SearchHit>>, HttpError> {
+    let Json(request) = request.map_err(|error| HttpError::bad_request(error.body_text()))?;
+    Ok(Json(service.search(request).await?))
+}
+
+struct HttpError(ErrorResponse);
+
+impl HttpError {
+    fn bad_request(message: String) -> Self {
+        Self(ErrorResponse {
+            code: ErrorCode::InvalidRequest,
+            message,
+        })
+    }
+}
+
+impl From<ServiceError> for HttpError {
+    fn from(error: ServiceError) -> Self {
+        if error.code() == ErrorCode::Internal {
+            tracing::error!(error = %error, "Vault operation failed");
+        }
+        Self(ErrorResponse {
+            code: error.code(),
+            message: error.to_string(),
+        })
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        let status = match self.0.code {
+            ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+            ErrorCode::VaultMismatch | ErrorCode::IndexStale | ErrorCode::IndexMissing => {
+                StatusCode::CONFLICT
+            }
+            ErrorCode::IndexBusy => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(self.0)).into_response()
+    }
 }
 
 #[cfg(test)]
@@ -35,20 +97,34 @@ mod tests {
     };
     use serde_json::Value;
     use tower::ServiceExt;
-    use vault_core::ServiceStatus;
 
-    fn test_status() -> ServiceStatus {
-        ServiceStatus {
-            service: "vaultd".to_owned(),
-            version: "0.1.0".to_owned(),
-            vault_path: "./fixtures/vault".to_owned(),
-            index_ready: false,
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "fastervault-http-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(root.join("vault")).unwrap();
+            Self(root)
+        }
+        fn service(&self) -> vaultd::service::VaultService {
+            vaultd::service::VaultService::open(&self.0.join("vault"), &self.0.join("data"))
+                .unwrap()
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
     #[tokio::test]
     async fn health_returns_ok_json() {
-        let response = build_router(test_status())
+        let fixture = Fixture::new();
+        let response = build_router(fixture.service())
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -67,7 +143,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_returns_service_status_json() {
-        let response = build_router(test_status())
+        let fixture = Fixture::new();
+        let response = build_router(fixture.service())
             .oneshot(Request::get("/v1/status").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -86,9 +163,154 @@ mod tests {
             serde_json::json!({
                 "service": "vaultd",
                 "version": "0.1.0",
-                "vault_path": "./fixtures/vault",
+                "vault_path": std::fs::canonicalize(fixture.0.join("vault")).unwrap().display().to_string(),
                 "index_ready": false
             })
+        );
+    }
+    async fn call(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn index_search_and_dynamic_status_share_typed_http_contracts() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("vault/a.md"), "# Rust\n\n任务取消 alpha\n").unwrap();
+        std::fs::write(f.0.join("vault/b.md"), "beta").unwrap();
+        let service = f.service();
+        let vault = service.status().await.unwrap().vault_path;
+        let app = build_router(service);
+        let (status, error) = call(
+            &app,
+            "POST",
+            "/v1/search",
+            serde_json::json!({"vault_path":vault,"query":"alpha"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "index_missing");
+        let (status, response) = call(
+            &app,
+            "POST",
+            "/v1/index",
+            serde_json::json!({"vault_path":vault}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["import"]["added"], 2);
+        assert_eq!(response["rebuild"]["indexed_chunks"], 2);
+        let (_, status) = call(&app, "GET", "/v1/status", Value::Null).await;
+        assert_eq!(status["index_ready"], true);
+        let (status, hits) = call(
+            &app,
+            "POST",
+            "/v1/search",
+            serde_json::json!({"vault_path":vault,"query":"任务取消","files":["a.md","a.md"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["stored"]["chunk"]["file_path"], "a.md");
+        assert_eq!(hits[0]["stored"]["chunk"]["start_line"], 3);
+        let (status, hits) = call(
+            &app,
+            "POST",
+            "/v1/search",
+            serde_json::json!({"vault_path":vault,"query":"alpha","files":["b.md"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hits, serde_json::json!([]));
+        std::fs::write(f.0.join("vault/a.md"), "gamma").unwrap();
+        vaultd::storage::SqliteStore::open(&f.0.join("data/metadata.sqlite"))
+            .unwrap()
+            .import(std::path::Path::new(&vault), &[])
+            .unwrap();
+        let (status, error) = call(
+            &app,
+            "POST",
+            "/v1/search",
+            serde_json::json!({"vault_path":vault,"query":"alpha"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "index_stale");
+        let (_, status) = call(&app, "GET", "/v1/status", Value::Null).await;
+        assert_eq!(status["index_ready"], false);
+    }
+
+    #[tokio::test]
+    async fn invalid_http_inputs_are_rejected_before_storage_work() {
+        let f = Fixture::new();
+        let service = f.service();
+        let vault = service.status().await.unwrap().vault_path;
+        let app = build_router(service);
+        for (path, body, status, code) in [
+            (
+                "/v1/index",
+                serde_json::json!({"vault_path":"/some/other/vault"}),
+                StatusCode::CONFLICT,
+                "vault_mismatch",
+            ),
+            (
+                "/v1/index",
+                serde_json::json!({"vault_path":vault,"files":["../outside.md"]}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                "/v1/search",
+                serde_json::json!({"vault_path":vault,"query":""}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                "/v1/search",
+                serde_json::json!({"vault_path":vault,"query":"x","limit":51}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                "/v1/search",
+                serde_json::json!({"vault_path":vault}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                "/v1/search",
+                serde_json::json!({"vault_path":vault,"query":"x","tag":"rust"}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ] {
+            let (actual, error) = call(&app, "POST", path, body).await;
+            assert_eq!(actual, status);
+            assert_eq!(error["code"], code);
+            assert!(error["message"].is_string());
+        }
+        assert!(!f.0.join("data/tantivy").exists());
+        assert_eq!(
+            call(&app, "GET", "/health", Value::Null).await.0,
+            StatusCode::OK
         );
     }
 }

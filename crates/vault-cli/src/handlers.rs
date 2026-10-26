@@ -8,12 +8,79 @@ use std::{
     path::Path,
 };
 
-pub(crate) fn handle_index(_common: &CommonArgs, _args: IndexArgs) -> Result<(), String> {
-    Err("index 功能尚未实现".to_string())
+pub(crate) async fn handle_index(common: &CommonArgs, args: IndexArgs) -> Result<(), String> {
+    check_server(args.server)?;
+    let request = vault_core::IndexRequest {
+        vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
+        files: common.files.clone(),
+    };
+    let response = DaemonClient::new(args.server)
+        .map_err(|e| e.to_string())?
+        .index(&request)
+        .await
+        .map_err(|e| e.to_string())?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+    } else {
+        format!(
+            "added: {}\nupdated: {}\nunchanged: {}\ndeleted: {}\nindexed_chunks: {}",
+            response.import.added,
+            response.import.updated,
+            response.import.unchanged,
+            response.import.deleted,
+            response.rebuild.indexed_chunks
+        )
+    };
+    print_output(&output)
 }
 
-pub(crate) fn handle_search(_common: &CommonArgs, _args: SearchArgs) -> Result<(), String> {
-    Err("search 功能尚未实现".to_string())
+pub(crate) async fn handle_search(common: &CommonArgs, args: SearchArgs) -> Result<(), String> {
+    check_server(args.server)?;
+    let request = vault_core::SearchRequest {
+        vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
+        files: common.files.clone(),
+        query: args.search,
+        limit: args.limit.into(),
+    };
+    let hits = DaemonClient::new(args.server)
+        .map_err(|e| e.to_string())?
+        .search(&request)
+        .await
+        .map_err(|e| e.to_string())?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+    } else if hits.is_empty() {
+        "No matches.".into()
+    } else {
+        hits.iter()
+            .map(|hit| {
+                let chunk = &hit.stored.chunk;
+                format!(
+                    "{}:{}-{}  {}  (score: {:.3})\n{}",
+                    chunk.file_path.display(),
+                    chunk.start_line,
+                    chunk.end_line,
+                    chunk.title.as_deref().unwrap_or("(untitled)"),
+                    hit.score,
+                    chunk.text
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    print_output(&output)
+}
+
+fn check_server(server: std::net::SocketAddr) -> Result<(), String> {
+    if !server.ip().is_loopback() {
+        return Err("--server must use a loopback address".into());
+    }
+    Ok(())
+}
+
+fn print_output(output: &str) -> Result<(), String> {
+    writeln!(io::stdout().lock(), "{output}")
+        .map_err(|error| format!("cannot write output: {error}"))
 }
 
 pub(crate) fn handle_context(_common: &CommonArgs, _args: ContextArgs) -> Result<(), String> {
@@ -28,9 +95,7 @@ pub(crate) async fn handle_status(common: &CommonArgs, args: StatusArgs) -> Resu
     if !common.files.is_empty() {
         return Err("status does not support --files".to_owned());
     }
-    if !args.server.ip().is_loopback() {
-        return Err("--server must use a loopback address in W02".to_owned());
-    }
+    check_server(args.server)?;
 
     let expected_vault = match &common.vault {
         Some(path) => {
@@ -77,8 +142,7 @@ pub(crate) async fn handle_status(common: &CommonArgs, args: StatusArgs) -> Resu
             status.service, status.version, status.vault_path, status.index_ready
         )
     };
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{output}").map_err(|error| format!("cannot write status: {error}"))
+    print_output(&output)
 }
 
 pub(crate) fn handle_watch(_common: &CommonArgs, _args: WatchArgs) -> Result<(), String> {

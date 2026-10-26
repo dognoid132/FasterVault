@@ -29,69 +29,91 @@ pub struct CommonArgs {
 
 impl CommonArgs {
     pub fn resolve_paths(&mut self) -> io::Result<()> {
-        // use current_dir as default if vault is not given
-        let vault = match &self.vault {
-            Some(path) => path.clone(),
+        self.resolve_scope(true)
+    }
+
+    /// Search selects saved paths, including notes that no longer exist on disk.
+    pub fn resolve_search_paths(&mut self) -> io::Result<()> {
+        self.resolve_scope(false)
+    }
+
+    fn resolve_scope(&mut self, require_files: bool) -> io::Result<()> {
+        let root = match &self.vault {
+            Some(root) => root.clone(),
             None => env::current_dir()?,
         };
-
-        // change to absolute path and analyse symlink
-        // canonicalize return err if the path doesnt exist, or the non-final component is not a dir
-        let vault = fs::canonicalize(&vault).map_err(|error| {
+        let vault = fs::canonicalize(&root).map_err(|error| {
             io::Error::new(
                 error.kind(),
-                format!("cant access Vault {}: {error}", vault.display()),
+                format!("cannot access Vault {}: {error}", root.display()),
             )
         })?;
-
         if !vault.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("The input Vault:{}, is not a dir", vault.display()),
+                "Vault must be a directory",
             ));
         }
-
-        // analyse the files arg
         let mut files = Vec::new();
-
         for input in &self.files {
-            // if not absolute, search from vault
-            let path = if input.is_absolute() {
+            // Index resolves disk files; search keeps names from the saved snapshot.
+            let absolute = if input.is_absolute() {
                 input.clone()
             } else {
                 vault.join(input)
             };
-
-            let path = fs::canonicalize(&path).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cant access the file {}: {error}", path.display()),
-                )
-            })?;
-
-            if !path.starts_with(&vault) {
+            let path = if require_files {
+                fs::canonicalize(&absolute)?
+            } else {
+                // Keep snapshot lookup independent from the current filesystem, even if a symlink changed.
+                absolute
+            };
+            // Resolve equivalent root prefixes (/var -> /private/var on macOS),
+            // without requiring the saved note or its deleted parent to exist.
+            let relative = match path.strip_prefix(&vault) {
+                Ok(relative) => relative.to_owned(),
+                Err(_) if !require_files => path
+                    .ancestors()
+                    .skip(1)
+                    .find_map(|prefix| {
+                        (fs::canonicalize(prefix).ok().as_deref() == Some(vault.as_path()))
+                            .then(|| path.strip_prefix(prefix).unwrap().to_owned())
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "file is outside the Vault")
+                    })?,
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "file is outside the Vault",
+                    ));
+                }
+            };
+            let mut normalized = PathBuf::new();
+            for part in relative.components() {
+                match part {
+                    std::path::Component::Normal(name) => normalized.push(name),
+                    std::path::Component::CurDir => {}
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "file scope must not contain '..'",
+                        ));
+                    }
+                }
+            }
+            if normalized.as_os_str().is_empty() || (require_files && !path.is_file()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("no file {} exists in Vault", path.display()),
+                    "file scope must name a file",
                 ));
             }
-
-            if !path.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} is not a file", path.display()),
-                ));
-            }
-
-            if !files.contains(&path) {
-                files.push(path);
+            if !files.contains(&normalized) {
+                files.push(normalized);
             }
         }
-
-        // Update the arguments only after all validation succeeds.
         self.vault = Some(vault);
         self.files = files;
-
         Ok(())
     }
 }

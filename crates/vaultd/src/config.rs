@@ -9,7 +9,13 @@ use std::{
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct DaemonConfig {
     pub vault_path: PathBuf,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
     pub listen_addr: SocketAddr,
+}
+
+fn default_data_dir() -> PathBuf {
+    PathBuf::from(".fastervault")
 }
 
 #[derive(Debug)]
@@ -93,6 +99,7 @@ mod tests {
         for address in ["0.0.0.0:7878", "[::]:7878", "192.0.2.1:7878"] {
             let config = DaemonConfig {
                 vault_path: env::current_dir().unwrap(),
+                data_dir: super::default_data_dir(),
                 listen_addr: address.parse().unwrap(),
             };
             assert!(
@@ -110,6 +117,7 @@ mod tests {
         for address in ["127.0.0.1:7878", "[::1]:7878", "127.0.0.1:0"] {
             let config = DaemonConfig {
                 vault_path: env::current_dir().unwrap(),
+                data_dir: super::default_data_dir(),
                 listen_addr: address.parse().unwrap(),
             };
             config.validate().unwrap();
@@ -144,6 +152,7 @@ mod tests {
     fn rejects_missing_vault_directory() {
         let config = DaemonConfig {
             vault_path: temporary_directory("missing-vault"),
+            data_dir: super::default_data_dir(),
             listen_addr: "127.0.0.1:7878".parse().unwrap(),
         };
 

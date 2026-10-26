@@ -1,6 +1,7 @@
 pub mod files;
 mod markdown;
 pub mod search;
+pub mod service;
 pub mod storage;
 
 use files::{SourceDocument, VaultFiles};

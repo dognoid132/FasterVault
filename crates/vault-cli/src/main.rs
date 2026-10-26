@@ -26,13 +26,17 @@ async fn run() -> Result<(), String> {
     } = Cli::parse();
 
     // Status must preserve an omitted Vault instead of defaulting to the CWD.
-    if !matches!(&command, Commands::Status(_)) {
-        commons.resolve_paths().map_err(|error| error.to_string())?;
+    match &command {
+        Commands::Status(_) => {}
+        Commands::Search(_) => commons
+            .resolve_search_paths()
+            .map_err(|error| error.to_string())?,
+        _ => commons.resolve_paths().map_err(|error| error.to_string())?,
     }
 
     match command {
-        Commands::Index(args) => handlers::handle_index(&commons, args),
-        Commands::Search(args) => handlers::handle_search(&commons, args),
+        Commands::Index(args) => handlers::handle_index(&commons, args).await,
+        Commands::Search(args) => handlers::handle_search(&commons, args).await,
         Commands::Context(args) => handlers::handle_context(&commons, args),
         Commands::Ask(args) => handlers::handle_ask(&commons, args),
         Commands::Status(args) => handlers::handle_status(&commons, args).await,

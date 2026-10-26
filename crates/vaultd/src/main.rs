@@ -9,7 +9,7 @@ use std::{error::Error, future::Future, io, path::PathBuf, process::ExitCode};
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use vault_core::ServiceStatus;
+use vaultd::service::VaultService;
 
 #[derive(Debug, Parser)]
 #[command(name = "vaultd", version, about = "FasterVault local daemon")]
@@ -59,15 +59,8 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     info!(vault_path = %config.vault_path.display(), "vault configured");
 
-    // Indexing is not implemented yet, so index_ready must remain false.
-    let status = ServiceStatus {
-        service: "vaultd".to_owned(),
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        vault_path: config.vault_path.display().to_string(),
-        index_ready: false,
-    };
-
-    let app = build_router(status);
+    let service = VaultService::open(&config.vault_path, &config.data_dir)?;
+    let app = build_router(service);
 
     // Bind the listener only after the configuration has been validated.
     let listener = TcpListener::bind(config.listen_addr)

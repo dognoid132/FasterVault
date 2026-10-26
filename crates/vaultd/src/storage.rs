@@ -54,6 +54,7 @@ pub enum StoreError {
     Json(serde_json::Error),
     Invalid(String),
     ImportBusy(PathBuf),
+    NotImported,
 }
 
 impl fmt::Display for StoreError {
@@ -63,6 +64,7 @@ impl fmt::Display for StoreError {
             Self::Sqlite(error) => write!(f, "SQLite: {error}"),
             Self::Json(error) => write!(f, "snapshot serialization: {error}"),
             Self::Invalid(message) => write!(f, "{message}"),
+            Self::NotImported => write!(f, "database has no imported Vault; run import first"),
             Self::ImportBusy(path) => write!(
                 f,
                 "import is busy for {}; retry after the current import finishes",
@@ -78,7 +80,7 @@ impl Error for StoreError {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::Invalid(_) | Self::ImportBusy(_) => None,
+            Self::Invalid(_) | Self::ImportBusy(_) | Self::NotImported => None,
         }
     }
 }
@@ -118,6 +120,26 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    pub(crate) fn check_vault(&self, root: &Path) -> Result<()> {
+        let bound: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT vault_root FROM metadata WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(bound) = bound
+            && Path::new(&bound) != root
+        {
+            return Err(StoreError::Invalid(format!(
+                "database belongs to Vault '{bound}', not '{}'",
+                root.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_snapshot(&mut self) -> Result<ReadSnapshot<'_>> {
         let transaction = self.connection.transaction()?;
         let vault_root: String = transaction
@@ -127,9 +149,7 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?
-            .ok_or_else(|| {
-                StoreError::Invalid("database has no imported Vault; run import first".into())
-            })?;
+            .ok_or_else(|| StoreError::NotImported)?;
         let file_metadata = transaction
             .prepare(
                 "SELECT file_id, file_path, content_hash, revision FROM files ORDER BY file_path",

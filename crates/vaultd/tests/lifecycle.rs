@@ -34,7 +34,9 @@ impl TestDirectory {
         fs::create_dir(&vault).unwrap();
 
         let config = self.path.join("vaultd.toml");
-        let text = format!("vault_path = {vault:?}\nlisten_addr = \"{address}\"\n");
+        let data = self.path.join("data");
+        let text =
+            format!("vault_path = {vault:?}\ndata_dir = {data:?}\nlisten_addr = \"{address}\"\n");
         fs::write(&config, text).unwrap();
         config
     }
