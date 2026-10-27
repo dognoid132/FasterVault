@@ -1,5 +1,13 @@
+#[cfg(test)]
+extern crate self as vaultd;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 pub mod files;
+pub mod http;
 mod markdown;
+pub mod qdrant;
 pub mod search;
 pub mod service;
 pub mod storage;

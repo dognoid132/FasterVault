@@ -43,6 +43,15 @@ pub struct ImportSummary {
     pub total_chunks: usize,
 }
 
+/// Chunk-level delta from one successful SQLite import.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkChangeSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub deleted: usize,
+}
+
 /// A ranked match with its source snapshot and persistent identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -50,7 +59,7 @@ pub struct SearchHit {
     pub stored: StoredChunk,
 }
 
-/// Metadata from a successfully published full index generation.
+/// Metadata from the current successfully published keyword index generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RebuildSummary {
     pub generation: String,
@@ -67,26 +76,37 @@ pub struct IndexRequest {
     pub files: Vec<std::path::PathBuf>,
 }
 
-/// Keyword query over the stored snapshot, optionally restricted to exact paths.
+/// Query over the stored snapshot, optionally restricted to exact paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SearchRequest {
     pub vault_path: std::path::PathBuf,
     pub query: String,
     #[serde(default)]
+    pub mode: SearchMode,
+    #[serde(default)]
     pub files: Vec<std::path::PathBuf>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Keyword,
+    Semantic,
 }
 
 fn default_search_limit() -> usize {
     5
 }
 
-/// Both phases must succeed before an index request returns this response.
+/// SQLite, vector updates and keyword publication must all succeed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
     pub import: ImportSummary,
+    pub chunks: ChunkChangeSummary,
     pub rebuild: RebuildSummary,
 }
 

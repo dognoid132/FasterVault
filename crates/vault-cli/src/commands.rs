@@ -25,6 +25,10 @@ pub struct IndexArgs {
 pub struct SearchArgs {
     pub search: String,
 
+    /// Retrieval method; keyword is the default.
+    #[arg(long, value_enum, default_value_t = RetrievalMode::Keyword)]
+    pub mode: RetrievalMode,
+
     /// Address of the local vaultd service.
     #[arg(long, default_value = "127.0.0.1:7878", value_name = "IP:PORT")]
     pub server: SocketAddr,
@@ -59,3 +63,17 @@ pub struct StatusArgs {
 
 #[derive(Args, Debug)]
 pub struct WatchArgs {}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum RetrievalMode {
+    Keyword,
+    Semantic,
+}
+impl From<RetrievalMode> for vault_core::SearchMode {
+    fn from(mode: RetrievalMode) -> Self {
+        match mode {
+            RetrievalMode::Keyword => Self::Keyword,
+            RetrievalMode::Semantic => Self::Semantic,
+        }
+    }
+}

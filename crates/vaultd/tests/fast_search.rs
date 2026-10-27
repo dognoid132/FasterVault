@@ -1,20 +1,24 @@
 #![cfg(unix)]
 
+mod support;
 use serde_json::Value;
+use std::sync::Arc;
 use std::{
-    fs::{self, File},
+    fs,
     path::PathBuf,
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use support::FakeVectors;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
     root: PathBuf,
     vault: PathBuf,
     config: PathBuf,
+    vectors: Arc<FakeVectors>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -37,6 +41,7 @@ impl Fixture {
             root,
             vault,
             config,
+            vectors: Arc::new(FakeVectors::default()),
         }
     }
     fn cli(&self, server: &str, command: &[&str], scope: &[&str]) -> Output {
@@ -65,66 +70,62 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.root);
     }
 }
+// The real CLI talks to the production router and service; only Cloud is replaced.
 struct Daemon {
-    child: Child,
-    log: PathBuf,
+    address: String,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 impl Daemon {
-    fn start(f: &Fixture, label: &str) -> Self {
-        let log = f.root.join(format!("{label}.log"));
-        let child = Command::new(env!("CARGO_BIN_EXE_vaultd"))
-            .args(["--config"])
-            .arg(&f.config)
-            .current_dir(f.root.join("elsewhere"))
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(File::create(&log).unwrap()))
-            .spawn()
-            .unwrap();
-        Self { child, log }
-    }
-    fn address(&mut self) -> String {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let log = fs::read_to_string(&self.log).unwrap();
-            if let Some(address) = log
-                .split_whitespace()
-                .find_map(|word| word.strip_prefix("listen_addr="))
-            {
-                return address.to_owned();
-            }
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "daemon exited: {log}"
-            );
-            assert!(Instant::now() < deadline, "startup timed out: {log}");
-            thread::sleep(Duration::from_millis(10));
+    fn start(f: &Fixture, _: &str) -> Self {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (shutdown, stop) = tokio::sync::oneshot::channel();
+        let vault = f.vault.clone();
+        let data = f.root.join("data");
+        let vectors = f.vectors.clone();
+        let thread = thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let service = vaultd::service::VaultService::open(&vault, &data, vectors)
+                        .await
+                        .unwrap();
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    ready_tx
+                        .send(listener.local_addr().unwrap().to_string())
+                        .unwrap();
+                    axum::serve(listener, vaultd::http::build_router(service))
+                        .with_graceful_shutdown(async {
+                            let _ = stop.await;
+                        })
+                        .await
+                        .unwrap();
+                });
+        });
+        Self {
+            address: ready_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            shutdown: Some(shutdown),
+            thread: Some(thread),
         }
     }
+    fn address(&mut self) -> String {
+        self.address.clone()
+    }
     fn stop(&mut self) {
-        assert!(
-            Command::new("kill")
-                .arg("-INT")
-                .arg(self.child.id().to_string())
-                .status()
-                .unwrap()
-                .success()
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success());
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
         }
     }
 }
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 fn json(output: Output) -> Value {
@@ -173,6 +174,18 @@ fn real_cli_indexes_searches_restarts_and_updates_one_configured_vault() {
         &["--files", "a.md", "--files", "a.md"],
     ));
     assert_eq!(english[0]["stored"], chinese[0]["stored"]);
+    let semantic = json(f.cli(
+        &address,
+        &[
+            "search",
+            "有关任务中止的笔记",
+            "--mode",
+            "semantic",
+            "--json",
+        ],
+        &["--files", "a.md"],
+    ));
+    assert_eq!(semantic[0]["stored"], english[0]["stored"]);
     assert_eq!(chinese.as_array().unwrap().len(), 1);
     assert_eq!(english[0]["stored"]["chunk"]["start_line"], 3);
     let text = f.cli(&address, &["search", "任务取消"], &[]);
@@ -305,17 +318,21 @@ fn corrupt_database_prevents_listening() {
     let f = Fixture::new();
     fs::create_dir(f.root.join("data")).unwrap();
     fs::write(f.root.join("data/metadata.sqlite"), "not sqlite").unwrap();
-    let mut daemon = Daemon::start(&f, "broken");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = daemon.child.try_wait().unwrap() {
-            assert!(!status.success());
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
-    let log = fs::read_to_string(&daemon.log).unwrap();
+    let qdrant = f.root.join("qdrant.toml");
+    fs::write(
+        &qdrant,
+        "endpoint = \"https://127.0.0.1:1\"\napi_key = \"test-key\"\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vaultd"))
+        .arg("--config")
+        .arg(&f.config)
+        .arg("--qdrant-config")
+        .arg(qdrant)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
     assert!(log.contains("vaultd failed"));
     assert!(!log.contains("vaultd listening"));
 }

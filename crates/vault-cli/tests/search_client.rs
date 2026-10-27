@@ -101,7 +101,7 @@ fn server(
 #[test]
 fn index_waits_longer_than_status_and_sends_canonical_vault_relative_files() {
     let f = Fixture::new();
-    let response = json!({"import":{"added":1,"updated":0,"unchanged":0,"deleted":0,"total_chunks":1},"rebuild":{"generation":"generation-test","indexed_chunks":1,"snapshot":"test"}});
+    let response = json!({"import":{"added":1,"updated":0,"unchanged":0,"deleted":0,"total_chunks":1},"chunks":{"added":1,"updated":0,"unchanged":0,"deleted":0},"rebuild":{"generation":"generation-test","indexed_chunks":1,"snapshot":"test"}});
     let (address, worker) = server(
         "/v1/index",
         "200 OK",
@@ -174,4 +174,34 @@ fn server_errors_keep_the_failure_phase_and_never_print_success_json() {
     assert!(error.contains("HTTP 500"));
     assert!(error.contains("SQLite import already committed"));
     worker.join().unwrap();
+}
+
+#[test]
+fn semantic_search_sends_mode_and_allows_cloud_latency() {
+    let f = Fixture::new();
+    let (address, worker) = server(
+        "/v1/search",
+        "200 OK",
+        json!([]),
+        Duration::from_millis(2200),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_vault"))
+        .args([
+            "search",
+            "意思相近",
+            "--mode",
+            "semantic",
+            "--json",
+            "--server",
+            &address,
+        ])
+        .current_dir(&f.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(worker.join().unwrap()["mode"], "semantic");
 }
