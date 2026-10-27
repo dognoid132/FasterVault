@@ -23,12 +23,16 @@ pub(crate) async fn handle_index(common: &CommonArgs, args: IndexArgs) -> Result
         serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
     } else {
         format!(
-            "added: {}\nupdated: {}\nunchanged: {}\ndeleted: {}\nindexed_chunks: {}",
+            "added: {}\nupdated: {}\nunchanged: {}\ndeleted: {}\nindexed_chunks: {}\nchunks_added: {}\nchunks_updated: {}\nchunks_unchanged: {}\nchunks_deleted: {}",
             response.import.added,
             response.import.updated,
             response.import.unchanged,
             response.import.deleted,
-            response.rebuild.indexed_chunks
+            response.rebuild.indexed_chunks,
+            response.chunks.added,
+            response.chunks.updated,
+            response.chunks.unchanged,
+            response.chunks.deleted
         )
     };
     print_output(&output)
@@ -40,6 +44,7 @@ pub(crate) async fn handle_search(common: &CommonArgs, args: SearchArgs) -> Resu
         vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
         files: common.files.clone(),
         query: args.search,
+        mode: args.mode.into(),
         limit: args.limit.into(),
     };
     let hits = DaemonClient::new(args.server)

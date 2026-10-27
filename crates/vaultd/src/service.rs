@@ -1,5 +1,6 @@
 use crate::{
     files::resolve_path,
+    qdrant::{QdrantError, VectorStore},
     search::{SearchError, SearchIndex},
     storage::{SqliteStore, StoreError},
 };
@@ -10,7 +11,9 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Mutex;
-use vault_core::{ErrorCode, IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus};
+use vault_core::{
+    ErrorCode, IndexRequest, IndexResponse, SearchHit, SearchMode, SearchRequest, ServiceStatus,
+};
 
 type Result<T> = std::result::Result<T, ServiceError>;
 
@@ -21,6 +24,7 @@ pub struct VaultService {
     database: PathBuf,
     index: PathBuf,
     update: Arc<Mutex<()>>,
+    vectors: Arc<dyn VectorStore>,
 }
 
 #[derive(Debug)]
@@ -33,6 +37,7 @@ pub enum ServiceError {
     Import(StoreError),
     Rebuild(SearchError),
     Search(SearchError),
+    Vector(QdrantError),
     Task(tokio::task::JoinError),
 }
 
@@ -45,7 +50,9 @@ impl ServiceError {
             Self::Search(SearchError::Missing | SearchError::Storage(StoreError::NotImported)) => {
                 ErrorCode::IndexMissing
             }
-            Self::Search(SearchError::Stale) => ErrorCode::IndexStale,
+            Self::Search(SearchError::Stale) | Self::Rebuild(SearchError::Stale) => {
+                ErrorCode::IndexStale
+            }
             Self::Search(SearchError::BadRequest(_)) => ErrorCode::InvalidRequest,
             Self::Search(SearchError::Busy) | Self::Rebuild(SearchError::Busy) => {
                 ErrorCode::IndexBusy
@@ -80,6 +87,10 @@ impl fmt::Display for ServiceError {
                 "index rebuild failed (SQLite import already committed): {error}"
             ),
             Self::Search(error) => write!(f, "{error}"),
+            Self::Vector(error) => write!(
+                f,
+                "vector index: {error}; cross-store update may be incomplete"
+            ),
             Self::Task(error) => write!(f, "blocking operation failed: {error}"),
         }
     }
@@ -91,6 +102,7 @@ impl Error for ServiceError {
             Self::Io(error) => Some(error),
             Self::Storage(error) | Self::Import(error) => Some(error),
             Self::Rebuild(error) | Self::Search(error) => Some(error),
+            Self::Vector(error) => Some(error),
             Self::Task(error) => Some(error),
             _ => None,
         }
@@ -99,7 +111,11 @@ impl Error for ServiceError {
 
 impl VaultService {
     /// Validates actual paths and stored data before the daemon starts listening.
-    pub fn open(vault: &Path, data_dir: &Path) -> Result<Self> {
+    pub async fn open(
+        vault: &Path,
+        data_dir: &Path,
+        vectors: Arc<dyn VectorStore>,
+    ) -> Result<Self> {
         if data_dir.as_os_str().is_empty() {
             return Err(ServiceError::InvalidRequest(
                 "data_dir must be a nonempty directory path".into(),
@@ -127,12 +143,19 @@ impl VaultService {
             database,
             index,
             update: Arc::new(Mutex::new(())),
+            vectors,
         };
         let mut store = service.open_store(true)?;
         // Missing and stale are usable startup states. Corrupt or incompatible indexes are not.
         SearchIndex::new(&service.index)
             .is_ready(&mut store)
             .map_err(ServiceError::Search)?;
+        let empty = service
+            .vectors
+            .ensure_ready(&service.vault)
+            .await
+            .map_err(ServiceError::Vector)?;
+        Self::reject_vector_backfill(&store, empty)?;
         Ok(service)
     }
 
@@ -152,18 +175,37 @@ impl VaultService {
             .try_lock_owned()
             .map_err(|_| ServiceError::Busy)?;
         let service = self.clone();
+        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             // Keep admission held even if the HTTP future is dropped while this work runs.
             let _guard = guard;
             before_import();
             let mut store = service.open_store(true)?;
-            let import = store
-                .import(&service.vault, &request.files)
+            let empty = runtime
+                .block_on(service.vectors.ensure_ready(&service.vault))
+                .map_err(ServiceError::Vector)?;
+            Self::reject_vector_backfill(&store, empty)?;
+            let outcome = store
+                .import_delta(&service.vault, &request.files)
                 .map_err(ServiceError::Import)?;
+            if outcome.changes.before.is_some()
+                && !service.index.join("CURRENT").exists()
+            {
+                return Err(ServiceError::Rebuild(SearchError::Invalid(
+                    "SQLite has an existing snapshot but no published keyword index; the previous delta may be lost; rebuild into fresh storage".into()
+                )));
+            }
+            runtime
+                .block_on(service.vectors.apply(&outcome.changes.upsert, &outcome.changes.deleted))
+                .map_err(ServiceError::Vector)?;
             let rebuild = SearchIndex::new(&service.index)
-                .rebuild(&mut store)
+                .apply_changes(&mut store, &outcome.changes)
                 .map_err(ServiceError::Rebuild)?;
-            Ok(IndexResponse { import, rebuild })
+            Ok(IndexResponse {
+                import: outcome.files,
+                chunks: outcome.chunks,
+                rebuild,
+            })
         })
         .await
         .map_err(ServiceError::Task)?
@@ -180,14 +222,26 @@ impl VaultService {
             return Err(ServiceError::Busy);
         }
         let service = self.clone();
+        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             if service.updating() {
                 return Err(ServiceError::Busy);
             }
             let mut store = service.open_store(false)?;
-            SearchIndex::new(&service.index)
-                .search(&mut store, &request.query, request.limit, &request.files)
-                .map_err(ServiceError::Search)
+            let index = SearchIndex::new(&service.index);
+            match request.mode {
+                SearchMode::Keyword => {
+                    index.search(&mut store, &request.query, request.limit, &request.files)
+                }
+                SearchMode::Semantic => {
+                    index.semantic_search(&mut store, &request.files, |files| {
+                        runtime
+                            .block_on(service.vectors.search(&request.query, request.limit, files))
+                            .map_err(|error| SearchError::Invalid(error.to_string()))
+                    })
+                }
+            }
+            .map_err(ServiceError::Search)
         })
         .await
         .map_err(ServiceError::Task)?
@@ -211,6 +265,15 @@ impl VaultService {
         })
         .await
         .map_err(ServiceError::Task)?
+    }
+
+    fn reject_vector_backfill(store: &SqliteStore, empty: bool) -> Result<()> {
+        if empty && !store.list().map_err(ServiceError::Storage)?.is_empty() {
+            return Err(ServiceError::Vector(QdrantError(
+                "automatic upload of existing SQLite chunks to a new or empty vector collection is not supported; initialize fresh local storage with an empty collection".into(),
+            )));
+        }
+        Ok(())
     }
 
     fn open_store(&self, writable: bool) -> Result<SqliteStore> {
@@ -262,6 +325,7 @@ impl VaultService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::FakeVectors;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -272,7 +336,10 @@ mod tests {
         let vault = root.join("vault");
         fs::create_dir_all(&vault).unwrap();
         fs::write(vault.join("note.md"), "alpha").unwrap();
-        let service = VaultService::open(&vault, &root.join("data")).unwrap();
+        let service =
+            VaultService::open(&vault, &root.join("data"), Arc::new(FakeVectors::default()))
+                .await
+                .unwrap();
         let request = IndexRequest {
             vault_path: service.vault.clone(),
             files: vec![],
@@ -301,6 +368,7 @@ mod tests {
             vault_path: service.vault.clone(),
             files: vec![],
             query: "alpha".into(),
+            mode: SearchMode::Keyword,
             limit: 5,
         };
         assert_eq!(

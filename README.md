@@ -1,13 +1,9 @@
 # FasterVault
-This project enables faster search and querying of your Obsidian knowledge vault for both users and agents. It is primarily written in Rust and Python.
 
-###
-The project composes of two parts of work:
-
-First, a Rust-based CLI and local vault service that provides direct access to the Obsidian vault. It is responsible for reading and parsing Markdown files, watching file changes, managing metadata, performing incremental indexing, and providing fast lexical search. It also exposes local APIs for the Python middleware and MCP interface.
-
-Second, a Python-based middleware responsible for generating embeddings, performing vector and hybrid retrieval, orchestrating RAG workflows with LangChain and LangGraph, constructing prompt context, interacting with LLMs, and managing agent workflows. Also we should provide a MCP interface acts as a thin adapter that exposes these capabilities to AI agents.
-
+A Rust CLI and local daemon for searching an Obsidian Vault. SQLite keeps source
+snapshots, Tantivy handles keyword search, and Qdrant Cloud Inference handles
+embedding and semantic search. V1 targets a single Vault and manual indexing;
+hybrid ranking, context, ask, and MCP are later work. No Python service is required.
 
 ## W03: inspect Markdown source chunks
 
@@ -46,7 +42,7 @@ recognized opening YAML frontmatter, and blank boundary lines are omitted.
 A preamble or headingless note uses `title: null`; empty sections produce no
 chunks. Headings in code, quotes, or lists do not split those blocks.
 Long sections are not size-limited yet; heading hierarchy, tags, links,
-Tantivy, watchers, and embeddings are future work. SQLite snapshots are available
+Watchers remain future work; current search and embedding support is described below. SQLite snapshots are available
 through the W04 example below.
 
 Success JSON goes to stdout. Errors go to stderr with exit code 1, with no
@@ -103,9 +99,10 @@ SQLite retains its two-second timeout for unrelated external SQL writers. Files 
 stored even when they contain no chunks. Notes themselves are never modified.
 
 New files start at revision 1. Unchanged content keeps file ID, chunk IDs, and
-revision. Changed content keeps file ID, increments revision, replaces its chunks,
-and allocates new chunk IDs. Old chunk IDs stop resolving and committed IDs are
-never reused for other content. Rebuilding after a future parser change is a
+revision. Changed content keeps file ID and increments revision. Since W07,
+chunks with identical title/body keep their IDs and receive updated positions;
+new or changed chunks receive new IDs. Retired IDs stop resolving and committed
+IDs are never reused for other content. Rebuilding after a future parser change is a
 separate operation: content hashes alone do not version the parsing rules.
 
 Import emits JSON counts for `added`, `updated`, `unchanged`, `deleted`, and
@@ -117,8 +114,7 @@ no successful JSON is printed on import failure.
 
 SQLite is bundled through `rusqlite`; no database service is needed. This first
 implementation prepares a batch in memory and uses one synchronous connection.
-Connection pooling, streaming/pagination, search, embeddings, and automatic
-watching are deferred. `.fastervault-dev/` is ignored by Git.
+Connection pooling, streaming/pagination, and automatic watching are deferred. `.fastervault-dev/` is ignored by Git.
 
 Validation:
 
@@ -181,22 +177,21 @@ query; its cost is included in the baseline rather than hidden.
 
 Rebuild creates an independent `generation-*` directory, commits and validates
 it, checks the SQLite snapshot again, then atomically replaces `CURRENT`.
-A rebuild lock rejects competing rebuilds; searches hold shared `READERS.lock`
-while using the current generation. Publication takes the exclusive reader lock,
-waits for those searches, switches CURRENT and cleans up registered old generations.
-The working tree's existing registration/receipt cleanup protocol is retained:
-INDEX_STATE.json records managed generations, and recursive cleanup verifies the
-directory's matching receipt. Unknown directories are left untouched. Missing or
-corrupt cleanup bookkeeping does not prevent searching a valid CURRENT index,
-but can prevent rebuild; readiness therefore does not depend on that bookkeeping.
+A rebuild lock rejects competing rebuilds; searches hold shared READERS.lock
+while using the current generation. Publication waits for those readers, switches
+CURRENT, then deletes only the generation CURRENT selected before this rebuild.
+The index root is program-owned: do not put user files inside or manually replace
+internal directories. No registry, ownership receipt, historical scan or automatic
+crash recovery is maintained. Legacy bookkeeping files are ignored.
 
-The index root must be outside the Vault, including through symlinks. New roots
-must be empty; unknown nonempty roots are rejected. Search only reads existing
-CURRENT, Manifest and reader coordination files; it never initializes or repairs
-them. Version, Vault, fingerprint, schema, document count and hit revision checks
-remain in place. Directory entries are synced before obsolete data is removed.
-If post-publication cleanup fails, the command reports that the new index was
-published and cleanup needs a retry; it never deletes the new CURRENT target.
+The root must be outside the Vault, including through symlinks. Without CURRENT,
+only a new/empty root or one containing coordination files is accepted. Other
+nonempty directories need manual cleanup. Current-directory, Manifest version,
+analyzer, schema and document-count checks are shared by query and delta loading;
+queries compare the current SQLite fingerprint, while updates compare delta.before.
+Directory entries are synced before the replaced index is deleted. If deletion
+fails after publication, the new index stays available and the error asks for
+manual cleanup; later rebuilds do not retry removing that historical leftover.
 
 For development databases that contain positions from before the CR fix,
 import into a fresh database and rebuild the index. Same-hash imports skip
@@ -234,7 +229,9 @@ connections and reuse the existing storage/search implementations.
 From the repository root, start the daemon in one terminal:
 
 ```bash
-cargo run -p vaultd -- --config config/example.toml
+cp config/qdrant.example.toml config/qdrant.local.toml
+# Fill in the local file with your Cloud gRPC endpoint and API key first.
+cargo run -p vaultd -- --config config/example.toml --qdrant-config config/qdrant.local.toml
 ```
 
 The example configuration uses `vault_path = "./fixtures/vault"`,
@@ -268,8 +265,8 @@ saved relative paths. An unknown saved path fails, without falling back to a
 whole-Vault query. Repeat `--files` for multiple notes; duplicates are removed.
 
 Index imports the full Vault when files are omitted, including deletion sync.
-A scoped index imports only selected files, preserves unselected records, then
-rebuilds the complete Tantivy index from SQLite. Search accepts `--limit 1..50`
+A scoped index imports only selected files and preserves unselected records.
+W07 applies the resulting chunk operations to both Tantivy and Qdrant. Search accepts `--limit 1..50`
 (default 5); `--json` returns the existing SearchHit array, including original
 text, relative path, title, byte/line positions, revision and score. Text output
 shows sources and text; no-match JSON is `[]`. Unsupported `index --rebuild`
@@ -281,8 +278,8 @@ The HTTP contract is:
 | --- | --- | --- |
 | GET /health | none | `{ "status": "ok" }` |
 | GET /v1/status | none | existing ServiceStatus fields with dynamic index_ready |
-| POST /v1/index | vault_path, optional files | `{ "import": ImportSummary, "rebuild": RebuildSummary }` |
-| POST /v1/search | vault_path, query, optional files/limit | SearchHit array |
+| POST /v1/index | vault_path, optional files | `{ "import": ImportSummary, "chunks": ChunkChangeSummary, "rebuild": RebuildSummary }` |
+| POST /v1/search | vault_path, query, optional mode/files/limit | SearchHit array |
 
 POST bodies use a canonical absolute `vault_path` identifying the configured
 Vault and Vault-relative `files` (default `[]`); search limit defaults to 5.
@@ -305,20 +302,107 @@ readers retain the library's snapshot/reader protections. Search/status readines
 checks the actual current index against SQLite instead of caching a permanent
 true value. A disk edit alone does not change the saved snapshot.
 
-Index waits up to 300 seconds; search/status wait 2 seconds. Connection timeout
+Index waits up to 300 seconds; keyword search/status wait 2 seconds; semantic search waits 35 seconds (the Cloud request has a 30-second timeout). Connection timeout
 is 2 seconds for all operations. An index request timeout or disconnect does not
 cancel already-running blocking work: the daemon keeps admission until that work
 ends. The CLI reports that indexing may still be running and does not retry
 implicitly. Ctrl-C gracefully drains requests and the runtime waits for active
 blocking tasks; no cancellation/recovery queue is introduced.
 
-This remains W06 integration, not final V1 incremental publication. SQLite import
-commits before full Tantivy rebuild. If rebuild fails, the error says import was
-already committed; an old index may be stale and unavailable until a successful
-retry. There is no cross-SQLite/Tantivy/Qdrant transaction, chunk incrementality,
-embedding, watcher, context/ask implementation or LLM call.
+## W07: semantic search and chunk-level updates
 
-Validation uses `cargo test --workspace --locked -- --test-threads=1` plus the
-existing check/fmt/diff commands. The real CLI/daemon integration tests need both
-workspace binaries; for a single-package run, build `cargo build --workspace --locked` first. The test suite covers restart, scoped updates, deletion/rename,
-errors, typed HTTP results, timeouts and canceled-waiter admission ownership.
+The Cloud configuration is separate from `config/example.toml`. It contains only
+`endpoint` (HTTPS gRPC URL, normally port 6334) and `api_key`. The real
+`config/qdrant.local.toml` is ignored by Git. The daemon requires
+`--qdrant-config`; missing/invalid configuration, connection errors, and incompatible
+collections fail before HTTP starts. Diagnostics do not print keys or raw SDK errors.
+
+Enable [Cloud Inference](https://qdrant.tech/documentation/embeddings/qdrant-cloud-inference/)
+on your cluster. The fixed collection is `fastervault`, with one unnamed
+384-dimensional Cosine vector and model `intfloat/multilingual-e5-small`.
+The daemon creates the collection and a keyword payload index for `file_path`.
+Collection metadata binds it to this Vault and model; an existing unlabelled or
+incompatible collection is rejected. Use a dedicated collection/cluster rather
+than sharing the numeric SQLite chunk IDs with another data set.
+
+Cloud receives chunk body text and query text through Rust `Document` requests.
+A Qdrant point ID is the SQLite chunk ID; the only point payload is `file_path`,
+needed for filtering. Source text, title and byte/line references always come
+from the pinned SQLite snapshot, never from a Cloud payload.
+
+```bash
+cargo run -p vault-cli -- search "如何终止正在运行的任务" --mode semantic --vault fixtures/vault --json
+# Without --mode, search remains keyword search.
+```
+
+HTTP uses the existing `/v1/search` with `"mode":"semantic"`; its default is
+`"keyword"`. Both return the existing SearchHit array and support the same exact
+saved-file scopes. Multiple files mean OR, with filtering applied before Top-K.
+Unknown paths fail; deleted originals can still be searched until a full index
+removes them from the saved snapshot.
+
+`SqliteStore::import_delta` matches exact `(title, body)` pairs within each file.
+Repeated identical chunks match in occurrence order. Unchanged chunks retain IDs
+even after movement or line shifts; only SQLite positions/revision change. A body
+or title change retires the old ID and allocates a new one. A file rename is still
+delete plus insert. The `chunks` response counts added/updated/deleted/unchanged
+chunks for the selected scope (including missing-file deletions on a full import).
+For statistics, unmatched old/new chunks under the same title pair as `updated`;
+a changed title counts as deletion plus addition. The actual index operations
+are always explicit new IDs and retired IDs. `import.total_chunks` remains the
+whole database count. Text output adds `chunks_added`, `chunks_updated`,
+`chunks_unchanged`, and `chunks_deleted` alongside existing file counts.
+
+An index request runs SQLite commit → Qdrant delete/upsert → Tantivy publication.
+Qdrant batches at most 64 points per request, waits for completed updates, and
+only embeds newly allocated IDs. Start with fresh local storage and an empty
+Cloud collection. Existing SQLite chunks cannot be automatically uploaded into
+a new or empty collection: startup or index rejects this state before importing
+new file content and asks for a fresh initialization. An empty local snapshot
+and empty collection remain valid. A no-change import sends no embedding/upsert
+request.
+Tantivy copies the current generation using independent files, deletes retired
+IDs and adds new IDs. The copy is validated, `CURRENT` is replaced atomically,
+and only the replaced generation is deleted under the existing reader lock.
+No changes means no new generation. Retained documents use their stable IDs;
+a file-wide revision change no longer invalidates an unchanged document.
+
+The Tantivy format is now **version 2** because chunk IDs must be indexed for
+term deletion. Old version 1 indexes are rejected at startup; during development,
+use fresh local storage and an empty dedicated Cloud collection. SQLite schema
+remains version 1. The independent storage/full-rebuild examples remain available
+for inspection; they do not synchronize Cloud and should not modify a daemon's
+active data directory.
+
+W07 has **no cross-store transaction, rollback, or recovery**. Any index phase
+failure returns an error. SQLite or Cloud may already have changed while CURRENT
+still identifies the older keyword index. Lost deltas or mismatched predecessors
+are rejected rather than published as an empty successful update. Retrying alone
+is not guaranteed to repair this state; coordinated publication and recovery are
+W08 work. Do not reset SQLite alone while reusing its Cloud collection.
+Readiness validates the local snapshot; it is not a continuous Cloud health
+probe or proof that a nonempty collection is complete. Already-started searches retain local snapshot
+protection, but cross-store consistency during concurrent updates is also W08 work.
+
+Validation:
+
+```bash
+cargo build --workspace --locked
+cargo test --workspace --locked -- --test-threads=1
+cargo check --workspace --all-targets --locked
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+git diff --check
+```
+
+CI uses the replaceable `VectorStore` interface. The real CLI is tested over HTTP
+against the production router/service with a fake Cloud adapter. Production-binary
+tests cover missing configuration, redacted diagnostics and unreachable Cloud;
+Cloud model quality and real account connectivity require separate live validation.
+No real credentials are loaded by tests. Local HTTP tests require loopback sockets.
+
+Live Cloud validation (2026-10-26) also passed 13 functional checks using four
+temporary chunks: real embedding, Chinese/English search, scopes, incremental
+updates/deletes, and restart. One Chinese-to-English query ranked the expected
+note third; this is a retrieval-quality gap, not a passing Top-1 example. The
+owned test collection was removed after validation; no real notes were used.

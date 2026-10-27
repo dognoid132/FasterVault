@@ -1,3 +1,4 @@
+use crate::service::{ServiceError, VaultService};
 use axum::{
     Json, Router,
     extract::{State, rejection::JsonRejection},
@@ -9,14 +10,13 @@ use serde::Serialize;
 use vault_core::{
     ErrorCode, ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus,
 };
-use vaultd::service::{ServiceError, VaultService};
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: &'static str,
 }
 
-pub(crate) fn build_router(service: VaultService) -> Router {
+pub fn build_router(service: VaultService) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/status", get(service_status))
@@ -91,11 +91,13 @@ impl IntoResponse for HttpError {
 #[cfg(test)]
 mod tests {
     use super::build_router;
+    use crate::test_support::FakeVectors;
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header::CONTENT_TYPE},
     };
     use serde_json::Value;
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     struct Fixture(std::path::PathBuf);
@@ -110,9 +112,14 @@ mod tests {
             std::fs::create_dir_all(root.join("vault")).unwrap();
             Self(root)
         }
-        fn service(&self) -> vaultd::service::VaultService {
-            vaultd::service::VaultService::open(&self.0.join("vault"), &self.0.join("data"))
-                .unwrap()
+        async fn service(&self) -> vaultd::service::VaultService {
+            vaultd::service::VaultService::open(
+                &self.0.join("vault"),
+                &self.0.join("data"),
+                Arc::new(FakeVectors::default()),
+            )
+            .await
+            .unwrap()
         }
     }
     impl Drop for Fixture {
@@ -124,7 +131,7 @@ mod tests {
     #[tokio::test]
     async fn health_returns_ok_json() {
         let fixture = Fixture::new();
-        let response = build_router(fixture.service())
+        let response = build_router(fixture.service().await)
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -144,7 +151,7 @@ mod tests {
     #[tokio::test]
     async fn status_returns_service_status_json() {
         let fixture = Fixture::new();
-        let response = build_router(fixture.service())
+        let response = build_router(fixture.service().await)
             .oneshot(Request::get("/v1/status").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -196,7 +203,7 @@ mod tests {
         let f = Fixture::new();
         std::fs::write(f.0.join("vault/a.md"), "# Rust\n\n任务取消 alpha\n").unwrap();
         std::fs::write(f.0.join("vault/b.md"), "beta").unwrap();
-        let service = f.service();
+        let service = f.service().await;
         let vault = service.status().await.unwrap().vault_path;
         let app = build_router(service);
         let (status, error) = call(
@@ -261,7 +268,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_http_inputs_are_rejected_before_storage_work() {
         let f = Fixture::new();
-        let service = f.service();
+        let service = f.service().await;
         let vault = service.status().await.unwrap().vault_path;
         let app = build_router(service);
         for (path, body, status, code) in [

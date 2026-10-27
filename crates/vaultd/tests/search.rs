@@ -413,6 +413,7 @@ fn missing_unbound_and_incompatible_indexes_fail() {
     let metadata = f.index.join(current.trim()).join("snapshot.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    let delta = store.import_delta(&f.vault, &[]).unwrap();
     for field in ["version", "analyzer"] {
         let original = manifest[field].clone();
         manifest[field] = if field == "version" {
@@ -422,6 +423,8 @@ fn missing_unbound_and_incompatible_indexes_fail() {
         };
         fs::write(&metadata, serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+        assert!(index.apply_changes(&mut store, &delta.changes).is_err());
+        assert_eq!(f.current(), current);
         manifest[field] = original;
     }
     fs::write(&metadata, serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -600,4 +603,84 @@ fn search_baseline() {
             "excludes": "process startup, import, rebuild, HTTP"
         })
     );
+}
+
+#[test]
+fn incremental_updates_retained_chunks_positions_and_removes_only_retired_ids() {
+    let f = Fixture::new();
+    f.write("a.md", "# A\nalpha\n\n# B\nbeta\n");
+    let mut store = f.open();
+    let index = SearchIndex::new(&f.index);
+    let first = store.import_delta(&f.vault, &[]).unwrap();
+    let generation = index
+        .apply_changes(&mut store, &first.changes)
+        .unwrap()
+        .generation;
+    let beta = index.search(&mut store, "beta", 5, &[]).unwrap()[0]
+        .stored
+        .clone();
+    let repeated = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(
+        index
+            .apply_changes(&mut store, &repeated.changes)
+            .unwrap()
+            .generation,
+        generation
+    );
+    f.write("a.md", "# A\nreplacement longer\nline two\n\n# B\nbeta\n");
+    let changed = store.import_delta(&f.vault, &[]).unwrap();
+    let next = index.apply_changes(&mut store, &changed.changes).unwrap();
+    assert_ne!(next.generation, generation);
+    assert!(!f.index.join(generation).exists());
+    assert!(
+        index
+            .search(&mut store, "alpha", 5, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        index
+            .search(&mut store, "replacement", 5, &[])
+            .unwrap()
+            .len(),
+        1
+    );
+    let hit = index.search(&mut store, "beta", 5, &[]).unwrap().remove(0);
+    assert_eq!(hit.stored.chunk_id, beta.chunk_id);
+    assert_eq!(hit.stored.revision, 2);
+    assert_eq!(hit.stored.chunk.start_line, 6);
+    f.write("a.md", "# B\nbeta\n");
+    let removed = store.import_delta(&f.vault, &[]).unwrap();
+    index.apply_changes(&mut store, &removed.changes).unwrap();
+    assert!(
+        index
+            .search(&mut store, "replacement", 5, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        index.search(&mut store, "beta", 5, &[]).unwrap()[0]
+            .stored
+            .chunk
+            .start_line,
+        2
+    );
+}
+
+#[test]
+fn lost_delta_is_rejected_without_replacing_current() {
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    let (mut store, index) = f.ready();
+    let current = f.current();
+    f.write("a.md", "beta");
+    store.import_delta(&f.vault, &[]).unwrap();
+    let no_changes = store.import_delta(&f.vault, &[]).unwrap();
+    assert!(
+        index
+            .apply_changes(&mut store, &no_changes.changes)
+            .is_err()
+    );
+    assert_eq!(f.current(), current);
+    assert!(!index.is_ready(&mut store).unwrap());
 }

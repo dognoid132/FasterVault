@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, VecDeque},
     error::Error,
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -9,7 +9,7 @@ use std::{
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
-use vault_core::{ImportSummary, NoteChunk, StoredChunk};
+use vault_core::{ChunkChangeSummary, ImportSummary, NoteChunk, StoredChunk};
 
 use crate::{PreparedDocument, files::VaultFiles, prepare_documents};
 
@@ -112,6 +112,22 @@ pub(crate) struct ReadSnapshot<'a> {
     pub chunks: Vec<StoredChunk>,
 }
 
+/// Committed chunk operations. Metadata-only edits keep their chunk identity.
+#[derive(Debug, Clone)]
+pub struct ChunkChanges {
+    pub before: Option<String>,
+    pub after: String,
+    pub upsert: Vec<StoredChunk>,
+    pub deleted: Vec<i64>,
+}
+
+#[derive(Debug)]
+pub struct ImportOutcome {
+    pub files: ImportSummary,
+    pub chunks: ChunkChangeSummary,
+    pub changes: ChunkChanges,
+}
+
 /// Synchronous snapshot storage for one Vault, independent of CLI and HTTP.
 pub struct SqliteStore {
     connection: Connection,
@@ -150,29 +166,8 @@ impl SqliteStore {
             )
             .optional()?
             .ok_or_else(|| StoreError::NotImported)?;
-        let file_metadata = transaction
-            .prepare(
-                "SELECT file_id, file_path, content_hash, revision FROM files ORDER BY file_path",
-            )?
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let chunks = transaction
-            .prepare(&format!("{SELECT_CHUNKS} ORDER BY c.chunk_id"))?
-            .query_map([], stored_chunk)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let encoded = serde_json::to_vec(&(SCHEMA_VERSION, &vault_root, &file_metadata, &chunks))?;
-        let fingerprint = format!("{:x}", Sha256::digest(&encoded));
-        let files = file_metadata
-            .into_iter()
-            .map(|(_, path, _, _)| path)
-            .collect();
+        let chunks = read_chunks(&transaction)?;
+        let (fingerprint, files) = snapshot_identity(&transaction, &vault_root, &chunks)?;
         Ok(ReadSnapshot {
             _transaction: transaction,
             vault_root,
@@ -247,12 +242,27 @@ impl SqliteStore {
         self.import_with_hook(root, requested, || {})
     }
 
+    /// Reports exact committed operations for derived keyword and vector indexes.
+    pub fn import_delta(&mut self, root: &Path, requested: &[PathBuf]) -> Result<ImportOutcome> {
+        self.import_delta_with_hook(root, requested, || {})
+    }
+
     fn import_with_hook(
         &mut self,
         root: &Path,
         requested: &[PathBuf],
         after_prepare: impl FnOnce(),
     ) -> Result<ImportSummary> {
+        self.import_delta_with_hook(root, requested, after_prepare)
+            .map(|outcome| outcome.files)
+    }
+
+    fn import_delta_with_hook(
+        &mut self,
+        root: &Path,
+        requested: &[PathBuf],
+        after_prepare: impl FnOnce(),
+    ) -> Result<ImportOutcome> {
         if !self.writable {
             return Err(StoreError::Invalid(
                 "cannot import through a read-only connection".into(),
@@ -279,6 +289,12 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?;
+        let before_chunks = read_chunks(&transaction)?;
+        let before = if bound.is_some() {
+            Some(snapshot_identity(&transaction, &root, &before_chunks)?.0)
+        } else {
+            None
+        };
         match bound {
             Some(bound) if bound != root => {
                 return Err(StoreError::Invalid(format!(
@@ -295,10 +311,17 @@ impl SqliteStore {
         }
 
         let mut summary = ImportSummary::default();
+        let mut chunk_summary = ChunkChangeSummary::default();
         let mut selected = BTreeSet::new();
         for (document, hash) in &documents {
             selected.insert(path_text(&document.source.file_path)?.to_owned());
-            import_document(&transaction, document, hash, &mut summary)?;
+            import_document(
+                &transaction,
+                document,
+                hash,
+                &mut summary,
+                &mut chunk_summary,
+            )?;
         }
         if requested.is_empty() {
             // Collect first so no statement remains active while deleting rows.
@@ -313,10 +336,37 @@ impl SqliteStore {
                 }
             }
         }
-        summary.total_chunks = read_count(&transaction)?;
-        // Dropping an uncommitted transaction rolls back every earlier write.
+        let after_chunks = read_chunks(&transaction)?;
+        summary.total_chunks = after_chunks.len();
+        let (after, _) = snapshot_identity(&transaction, &root, &after_chunks)?;
+        let old: HashMap<_, _> = before_chunks
+            .iter()
+            .map(|stored| (stored.chunk_id, stored))
+            .collect();
+        let current: BTreeSet<_> = after_chunks.iter().map(|stored| stored.chunk_id).collect();
+        let upsert: Vec<_> = after_chunks
+            .iter()
+            .filter(|stored| !old.contains_key(&stored.chunk_id))
+            .cloned()
+            .collect();
+        let deleted: Vec<_> = before_chunks
+            .iter()
+            .filter(|stored| !current.contains(&stored.chunk_id))
+            .map(|stored| stored.chunk_id)
+            .collect();
+        chunk_summary.added = upsert.len() - chunk_summary.updated;
+        chunk_summary.deleted = deleted.len() - chunk_summary.updated;
         transaction.commit()?;
-        Ok(summary)
+        Ok(ImportOutcome {
+            files: summary,
+            chunks: chunk_summary,
+            changes: ChunkChanges {
+                before,
+                after,
+                upsert,
+                deleted,
+            },
+        })
     }
 
     /// Lists stored chunks in deterministic path and source order.
@@ -440,11 +490,42 @@ fn validate_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn read_chunks(connection: &Connection) -> Result<Vec<StoredChunk>> {
+    Ok(connection
+        .prepare(&format!("{SELECT_CHUNKS} ORDER BY c.chunk_id"))?
+        .query_map([], stored_chunk)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn snapshot_identity(
+    connection: &Connection,
+    root: &str,
+    chunks: &[StoredChunk],
+) -> Result<(String, BTreeSet<String>)> {
+    let files = connection
+        .prepare("SELECT file_id, file_path, content_hash, revision FROM files ORDER BY file_path")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let encoded = serde_json::to_vec(&(SCHEMA_VERSION, root, &files, chunks))?;
+    Ok((
+        format!("{:x}", Sha256::digest(&encoded)),
+        files.into_iter().map(|(_, path, _, _)| path).collect(),
+    ))
+}
+
 fn import_document(
     transaction: &rusqlite::Transaction<'_>,
     document: &PreparedDocument,
     hash: &str,
     summary: &mut ImportSummary,
+    chunks: &mut ChunkChangeSummary,
 ) -> Result<()> {
     let source = &document.source;
     let path = path_text(&source.file_path)?;
@@ -456,8 +537,13 @@ fn import_document(
         )
         .optional()?;
     let file_id = match existing {
-        Some((_, previous_hash, _)) if previous_hash == hash => {
+        Some((file_id, previous_hash, _)) if previous_hash == hash => {
             summary.unchanged += 1;
+            chunks.unchanged += transaction.query_row(
+                "SELECT count(*) FROM chunks WHERE file_id = ?1",
+                [file_id],
+                |row| read_position(row, 0),
+            )?;
             return Ok(());
         }
         Some((file_id, _, revision)) => {
@@ -468,7 +554,6 @@ fn import_document(
                 "UPDATE files SET content_hash = ?1, revision = ?2, source_text = ?3 WHERE file_id = ?4",
                 params![hash, revision, source.text, file_id],
             )?;
-            transaction.execute("DELETE FROM chunks WHERE file_id = ?1", [file_id])?;
             summary.updated += 1;
             file_id
         }
@@ -481,21 +566,82 @@ fn import_document(
             transaction.last_insert_rowid()
         }
     };
-    let mut insert = transaction.prepare(
-        "INSERT INTO chunks (file_id, ordinal, title, text, start_byte, end_byte, start_line, end_line)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
-    for (ordinal, chunk) in document.chunks.iter().enumerate() {
-        insert.execute(params![
-            file_id,
-            sql_integer(ordinal)?,
-            chunk.title,
-            chunk.text,
-            sql_integer(chunk.start_byte)?,
-            sql_integer(chunk.end_byte)?,
-            sql_integer(chunk.start_line)?,
-            sql_integer(chunk.end_line)?,
-        ])?;
+    let old = transaction
+        .prepare(&format!(
+            "{SELECT_CHUNKS} WHERE f.file_id = ?1 ORDER BY c.ordinal"
+        ))?
+        .query_map([file_id], stored_chunk)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut exact: HashMap<_, VecDeque<usize>> = HashMap::new();
+    for (index, stored) in old.iter().enumerate() {
+        exact
+            .entry((stored.chunk.title.as_ref(), stored.chunk.text.as_str()))
+            .or_default()
+            .push_back(index);
+    }
+    let matched: Vec<_> = document
+        .chunks
+        .iter()
+        .map(|chunk| {
+            exact
+                .get_mut(&(chunk.title.as_ref(), chunk.text.as_str()))
+                .and_then(VecDeque::pop_front)
+        })
+        .collect();
+    let retained: BTreeSet<_> = matched.iter().flatten().copied().collect();
+    let mut replacements: HashMap<_, usize> = HashMap::new();
+    for (index, stored) in old.iter().enumerate() {
+        if !retained.contains(&index) {
+            *replacements.entry(stored.chunk.title.as_ref()).or_default() += 1;
+        }
+    }
+    // Move old ordinals out of the destination range before reordering retained rows.
+    if !old.is_empty() {
+        let maximum: i64 = transaction.query_row(
+            "SELECT max(ordinal) FROM chunks WHERE file_id = ?1",
+            [file_id],
+            |row| row.get(0),
+        )?;
+        let shift = maximum
+            .checked_add(sql_integer(document.chunks.len())?)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| StoreError::Invalid("chunk ordinal overflow".into()))?;
+        maximum
+            .checked_add(shift)
+            .ok_or_else(|| StoreError::Invalid("chunk ordinal overflow".into()))?;
+        transaction.execute(
+            "UPDATE chunks SET ordinal = ordinal + ?1 WHERE file_id = ?2",
+            params![shift, file_id],
+        )?;
+    }
+    let mut insert = transaction.prepare("INSERT INTO chunks (file_id, ordinal, title, text, start_byte, end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+    for (ordinal, (chunk, previous)) in document.chunks.iter().zip(&matched).enumerate() {
+        if let Some(index) = previous {
+            transaction.execute("UPDATE chunks SET ordinal = ?1, start_byte = ?2, end_byte = ?3, start_line = ?4, end_line = ?5 WHERE chunk_id = ?6", params![sql_integer(ordinal)?, sql_integer(chunk.start_byte)?, sql_integer(chunk.end_byte)?, sql_integer(chunk.start_line)?, sql_integer(chunk.end_line)?, old[*index].chunk_id])?;
+            chunks.unchanged += 1;
+        } else {
+            if let Some(count) = replacements.get_mut(&chunk.title.as_ref())
+                && *count > 0
+            {
+                *count -= 1;
+                chunks.updated += 1;
+            }
+            insert.execute(params![
+                file_id,
+                sql_integer(ordinal)?,
+                chunk.title,
+                chunk.text,
+                sql_integer(chunk.start_byte)?,
+                sql_integer(chunk.end_byte)?,
+                sql_integer(chunk.start_line)?,
+                sql_integer(chunk.end_line)?
+            ])?;
+        }
+    }
+    for (index, stored) in old.iter().enumerate() {
+        if !retained.contains(&index) {
+            transaction.execute("DELETE FROM chunks WHERE chunk_id = ?1", [stored.chunk_id])?;
+        }
     }
     Ok(())
 }
@@ -525,12 +671,6 @@ fn stored_chunk(row: &Row<'_>) -> rusqlite::Result<StoredChunk> {
             end_line: read_position(row, 9)?,
         },
     })
-}
-
-fn read_count(connection: &Connection) -> Result<usize> {
-    let count: i64 = connection.query_row("SELECT count(*) FROM chunks", [], |row| row.get(0))?;
-    usize::try_from(count)
-        .map_err(|_| StoreError::Invalid("chunk count exceeds platform range".into()))
 }
 
 fn read_position(row: &Row<'_>, index: usize) -> rusqlite::Result<usize> {

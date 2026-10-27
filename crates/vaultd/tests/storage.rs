@@ -780,3 +780,69 @@ fn real_import_process_is_rejected_while_another_process_holds_the_lock() {
     );
     assert_eq!(store.list().unwrap()[0].chunk.text, "new");
 }
+
+#[test]
+fn delta_preserves_unchanged_ids_and_reports_one_replacement() {
+    let f = Fixture::new();
+    f.write("a.md", "# A\nalpha\n\n# B\nbeta\n");
+    let mut store = f.store();
+    let first = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(first.chunks.added, 2);
+    assert_eq!(first.changes.upsert.len(), 2);
+    assert!(first.changes.before.is_none());
+    let old = store.list().unwrap();
+    let second = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(second.chunks.unchanged, 2);
+    assert_eq!(second.changes.before.as_ref(), Some(&second.changes.after));
+    assert!(second.changes.upsert.is_empty() && second.changes.deleted.is_empty());
+    f.write("a.md", "# A\nalpha changed\n\n# B\nbeta\n");
+    let changed = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(
+        (
+            changed.chunks.added,
+            changed.chunks.updated,
+            changed.chunks.deleted,
+            changed.chunks.unchanged
+        ),
+        (0, 1, 0, 1)
+    );
+    assert_eq!(changed.changes.deleted, vec![old[0].chunk_id]);
+    assert_eq!(changed.changes.upsert.len(), 1);
+    assert_eq!(store.list().unwrap()[1].chunk_id, old[1].chunk_id);
+    assert!(store.list().unwrap()[1].chunk.start_byte > old[1].chunk.start_byte);
+    assert!(store.get(old[0].chunk_id).is_err());
+}
+
+#[test]
+fn moved_chunks_and_duplicate_content_keep_ids_in_occurrence_order() {
+    let f = Fixture::new();
+    f.write("a.md", "# Same\nsame\n\n# Same\nsame\n\n# Other\nother\n");
+    let mut store = f.store();
+    store.import_delta(&f.vault, &[]).unwrap();
+    let old = store.list().unwrap();
+    f.write("a.md", "# Other\nother\n\n# Same\nsame\n\n# Same\nsame\n");
+    let moved = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(moved.chunks.unchanged, 3);
+    assert!(moved.changes.upsert.is_empty() && moved.changes.deleted.is_empty());
+    let ids: Vec<_> = store.list().unwrap().iter().map(|c| c.chunk_id).collect();
+    assert_eq!(ids, vec![old[2].chunk_id, old[0].chunk_id, old[1].chunk_id]);
+
+    fs::remove_file(f.vault.join("a.md")).unwrap();
+    let removed = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(removed.chunks.deleted, 3);
+    assert_eq!(removed.changes.deleted.len(), 3);
+}
+
+#[test]
+fn delta_failure_rolls_back_retained_metadata_and_new_ids() {
+    let f = Fixture::new();
+    f.write("a.md", "# A\nalpha\n\n# B\nbeta\n");
+    let mut store = f.store();
+    store.import_delta(&f.vault, &[]).unwrap();
+    let before = store.list().unwrap();
+    Connection::open(&f.db).unwrap().execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT, 'injected'); END;").unwrap();
+    f.write("a.md", "# B\nbeta\n\n# A\nchanged\n");
+    assert!(store.import_delta(&f.vault, &[]).is_err());
+    assert_eq!(store.list().unwrap(), before);
+    assert_eq!(f.file("a.md").2, 1);
+}

@@ -7,3 +7,4 @@
 
 .fastervault-dev/
 .fastervault/
+config/qdrant.local.toml

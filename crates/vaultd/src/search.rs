@@ -1,6 +1,6 @@
 use crate::{
     files::resolve_path as resolve_index_path,
-    storage::{ReadSnapshot, SCHEMA_VERSION, SqliteStore, StoreError},
+    storage::{ChunkChanges, ReadSnapshot, SCHEMA_VERSION, SqliteStore, StoreError},
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -20,14 +20,15 @@ use tantivy::{
     query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser, TermQuery},
     query_grammar::{self, Delimiter, UserInputAst, UserInputLeaf},
     schema::{
-        Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
+        Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
+        Value,
     },
     tokenizer::{LowerCaser, TextAnalyzer, Token, TokenFilter, TokenStream, Tokenizer},
 };
 use tantivy_jieba::JiebaTokenizer;
 use vault_core::{RebuildSummary, SearchHit};
 
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 const ANALYZER_VERSION: &str = "jieba-search-unicode-words-lower-v1";
 const TOKENIZER_NAME: &str = "vault_bilingual";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -55,7 +56,10 @@ impl fmt::Display for SearchError {
             Self::Json(e) => write!(f, "index metadata: {e}"),
             Self::Invalid(message) | Self::BadRequest(message) => write!(f, "{message}"),
             Self::Missing => write!(f, "missing CURRENT; run index or rebuild first"),
-            Self::Stale => write!(f, "index is stale or belongs to another Vault; run rebuild"),
+            Self::Stale => write!(
+                f,
+                "index is stale: snapshot does not match SQLite; incremental update cannot repair it; rebuild into fresh storage"
+            ),
             Self::Busy => write!(f, "index rebuild is locked; retry after it finishes"),
         }
     }
@@ -105,63 +109,6 @@ struct Manifest {
     indexed_chunks: usize,
 }
 
-const STATE_FILE: &str = "INDEX_STATE.json";
-const GENERATION_OWNER: &str = ".fastervault-generation";
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IndexState {
-    version: u32,
-    purpose: String,
-    vault_root: String,
-    generations: BTreeSet<String>,
-}
-
-impl IndexState {
-    fn load(directory: &Path) -> Result<Self> {
-        if !fs::symlink_metadata(directory.join(STATE_FILE))?
-            .file_type()
-            .is_file()
-        {
-            return Err(invalid("index state must be a regular file"));
-        }
-        let state: Self = serde_json::from_slice(&fs::read(directory.join(STATE_FILE))?)?;
-        if state.version != 1
-            || state.purpose != "fastervault-search"
-            || !Path::new(&state.vault_root).is_absolute()
-            || state.generations.iter().any(|name| !valid_generation(name))
-        {
-            return Err(invalid(
-                "invalid or incompatible index state; use a new empty index directory",
-            ));
-        }
-        Ok(state)
-    }
-
-    fn save(&self, directory: &Path) -> Result<()> {
-        let temporary = directory.join(format!(
-            "INDEX_STATE-{}-{}.tmp",
-            std::process::id(),
-            NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let result = (|| {
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
-            file.sync_all()?;
-            fs::rename(&temporary, directory.join(STATE_FILE))?;
-            sync_directory(directory)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result
-    }
-}
-
 /// Rebuilds and searches immutable index generations from SQLite snapshots.
 pub struct SearchIndex {
     directory: PathBuf,
@@ -178,9 +125,26 @@ impl SearchIndex {
         self.rebuild_with_hook(store, || Ok(()))
     }
 
+    pub fn apply_changes(
+        &self,
+        store: &mut SqliteStore,
+        changes: &ChunkChanges,
+    ) -> Result<RebuildSummary> {
+        self.build(store, Some(changes), || Ok(()))
+    }
+
     fn rebuild_with_hook(
         &self,
         store: &mut SqliteStore,
+        after_build: impl FnOnce() -> Result<()>,
+    ) -> Result<RebuildSummary> {
+        self.build(store, None, after_build)
+    }
+
+    fn build(
+        &self,
+        store: &mut SqliteStore,
+        changes: Option<&ChunkChanges>,
         after_build: impl FnOnce() -> Result<()>,
     ) -> Result<RebuildSummary> {
         // Release the initial read transaction before the expensive index build.
@@ -192,22 +156,25 @@ impl SearchIndex {
         if directory.starts_with(&vault_root) {
             return Err(invalid("index directory must be outside the Vault"));
         }
-        // Refuse unknown data before even creating a coordination file.
-        let initialize = match fs::read_dir(&directory) {
-            Ok(mut entries) => {
-                if directory.join(STATE_FILE).exists() {
-                    false
-                } else if entries.next().transpose()?.is_none() {
-                    true
-                } else {
-                    return Err(invalid(
-                        "unmanaged nonempty index directory; use a new empty directory",
-                    ));
+        // The index root is program-owned. Crash leftovers without CURRENT need
+        // manual cleanup; do not adopt an unrelated nonempty directory.
+        if !directory.join("CURRENT").exists() {
+            match fs::read_dir(&directory) {
+                Ok(mut entries) => {
+                    if entries.any(|entry| {
+                        entry.map_or(true, |e| {
+                            e.file_name() != "REBUILD.lock" && e.file_name() != "READERS.lock"
+                        })
+                    }) {
+                        return Err(invalid(
+                            "nonempty index directory has no CURRENT; use an empty directory or clean it manually",
+                        ));
+                    }
                 }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error.into()),
-        };
+        }
         fs::create_dir_all(&directory)?;
         let lock = OpenOptions::new()
             .read(true)
@@ -223,28 +190,13 @@ impl SearchIndex {
             }
         })?;
 
-        let mut state = if directory.join(STATE_FILE).exists() {
-            IndexState::load(&directory)?
-        } else {
-            if !initialize
-                || fs::read_dir(&directory)?
-                    .any(|entry| entry.map_or(true, |e| e.file_name() != "REBUILD.lock"))
-            {
-                return Err(invalid(
-                    "unmanaged nonempty index directory; use a new empty directory",
-                ));
+        let previous = current_generation(&directory)?;
+        if let Some(name) = &previous {
+            let manifest: Manifest =
+                serde_json::from_slice(&fs::read(directory.join(name).join("snapshot.json"))?)?;
+            if manifest.vault_root != vault_root {
+                return Err(invalid("index belongs to another Vault"));
             }
-            let state = IndexState {
-                version: 1,
-                purpose: "fastervault-search".into(),
-                vault_root: vault_root.clone(),
-                generations: BTreeSet::new(),
-            };
-            state.save(&directory)?;
-            state
-        };
-        if state.vault_root != vault_root {
-            return Err(invalid("index belongs to another Vault"));
         }
         let _ = OpenOptions::new()
             .read(true)
@@ -252,6 +204,42 @@ impl SearchIndex {
             .create(true)
             .truncate(false)
             .open(directory.join("READERS.lock"))?;
+
+        if changes.is_some_and(|delta| delta.after != fingerprint) {
+            return Err(invalid(
+                "chunk changes do not describe the current SQLite snapshot",
+            ));
+        }
+        let fields = Fields::new();
+        // Pin the old generation while copying its immutable files for a delta update.
+        let incremental_source = if let (Some(delta), Some(name)) = (changes, previous.as_ref()) {
+            let access = open_index_lock(&directory)?;
+            FileExt::lock_shared(&access)?;
+            let source = directory.join(name);
+            let (manifest, index, reader) = open_generation(&source, &fields)?;
+            if delta.before.as_deref() != Some(manifest.fingerprint.as_str()) {
+                return Err(SearchError::Stale);
+            }
+            if manifest.fingerprint == fingerprint
+                && delta.upsert.is_empty()
+                && delta.deleted.is_empty()
+            {
+                let snapshot = store.read_snapshot()?;
+                if snapshot.fingerprint != fingerprint {
+                    return Err(SearchError::Stale);
+                }
+                return Ok(RebuildSummary {
+                    generation: name.clone(),
+                    indexed_chunks: chunks.len(),
+                    snapshot: fingerprint,
+                });
+            }
+            drop(reader);
+            drop(index);
+            Some((source, access))
+        } else {
+            None
+        };
 
         let generation = format!(
             "generation-{}-{}-{}",
@@ -262,16 +250,42 @@ impl SearchIndex {
                 .as_nanos(),
             NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
         );
-        let mut pending = prepare_generation(&directory, &mut state, &generation, || {})?;
+        let mut pending = prepare_generation(&directory, &generation)?;
         let path = &pending.path;
-        let fields = Fields::new();
-        let index = Index::create_in_dir(path, fields.schema.clone())?;
+        let incremental = incremental_source.is_some();
+        let index = if let Some((source, access)) = incremental_source {
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name == ".fastervault-generation" || name == "snapshot.json" {
+                    continue;
+                }
+                if !entry.file_type()?.is_file() {
+                    return Err(invalid("index entries must be regular files"));
+                }
+                let destination = path.join(name);
+                fs::copy(entry.path(), &destination)?;
+                File::open(destination)?.sync_all()?;
+            }
+            drop(access);
+            Index::open_in_dir(path)?
+        } else {
+            Index::create_in_dir(path, fields.schema.clone())?
+        };
         register_analyzer(&index);
         let mut writer = index.writer_with_num_threads::<TantivyDocument>(1, 50_000_000)?;
-        for stored in &chunks {
+        let additions = match (incremental, changes) {
+            (true, Some(delta)) => {
+                for id in &delta.deleted {
+                    writer.delete_term(Term::from_field_i64(fields.chunk_id, *id));
+                }
+                &delta.upsert
+            }
+            _ => &chunks,
+        };
+        for stored in additions {
             let mut document = TantivyDocument::default();
             document.add_i64(fields.chunk_id, stored.chunk_id);
-            document.add_i64(fields.revision, stored.revision);
             document.add_text(fields.title, stored.chunk.title.as_deref().unwrap_or(""));
             document.add_text(fields.text, &stored.chunk.text);
             document.add_text(fields.file_path, path_text(&stored.chunk.file_path)?);
@@ -319,11 +333,18 @@ impl SearchIndex {
         fs::rename(&pending.pointer, directory.join("CURRENT"))?;
         pending.published = true;
         drop(snapshot);
-        cleanup_generations(&directory, &generation, &mut state).map_err(|error| {
-            invalid(format!(
-                "index {generation} was published, but old index cleanup failed: {error}; run rebuild to retry cleanup"
-            ))
-        })?;
+        // Only remove the directory replaced by this publication. Do not scan history.
+        let cleanup = (|| -> io::Result<()> {
+            sync_directory(&directory)?;
+            if let Some(previous) = &previous {
+                fs::remove_dir_all(directory.join(previous))?;
+            }
+            Ok(())
+        })();
+        cleanup.map_err(|error| invalid(format!(
+            "index {generation} was published, but old index removal failed: {error}; inspect {} and remove leftover directories manually",
+            directory.display()
+        )))?;
         Ok(RebuildSummary {
             generation,
             indexed_chunks: chunks.len(),
@@ -406,15 +427,12 @@ impl SearchIndex {
                 .get_first(fields.chunk_id)
                 .and_then(|v| v.as_i64())
                 .ok_or_else(|| invalid("index document has no chunk ID"))?;
-            let revision = document
-                .get_first(fields.revision)
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| invalid("index document has no revision"))?;
             let stored = by_id
                 .get(&id)
                 .ok_or_else(|| invalid("indexed chunk is missing from SQLite"))?;
-            if stored.revision != revision || !score.is_finite() {
-                return Err(invalid("indexed revision or score is invalid"));
+            // A retained chunk can belong to a newer file revision; identity is its stable ID.
+            if !score.is_finite() {
+                return Err(invalid("indexed score is invalid"));
             }
             hits.push(SearchHit {
                 score,
@@ -423,6 +441,43 @@ impl SearchIndex {
         }
         Ok(hits)
     }
+    /// Pins the same validated SQLite snapshot while the vector adapter returns IDs.
+    pub(crate) fn semantic_search(
+        &self,
+        store: &mut SqliteStore,
+        requested: &[PathBuf],
+        query: impl FnOnce(&[PathBuf]) -> Result<Vec<(i64, f32)>>,
+    ) -> Result<Vec<SearchHit>> {
+        let view = self.open_snapshot(store, || Ok(()))?;
+        let paths = selected_paths(&view.snapshot.files, requested)?;
+        let files: Vec<_> = paths.iter().map(PathBuf::from).collect();
+        let by_id: HashMap<_, _> = view
+            .snapshot
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.chunk_id, chunk))
+            .collect();
+        let mut seen = BTreeSet::new();
+        query(&files)?
+            .into_iter()
+            .map(|(id, score)| {
+                let stored = by_id.get(&id).ok_or_else(|| {
+                    invalid("Qdrant chunk is missing from SQLite; index state is incomplete")
+                })?;
+                if !score.is_finite()
+                    || !seen.insert(id)
+                    || (!paths.is_empty() && !paths.contains(path_text(&stored.chunk.file_path)?))
+                {
+                    return Err(invalid("Qdrant returned an invalid or out-of-scope result"));
+                }
+                Ok(SearchHit {
+                    score,
+                    stored: (*stored).clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Validates the same snapshot and index metadata used by search, without a fake query.
     pub fn is_ready(&self, store: &mut SqliteStore) -> Result<bool> {
         match self.open_snapshot(store, || Ok(())) {
@@ -455,39 +510,9 @@ impl SearchIndex {
         let access_lock = open_index_lock(&self.directory)?;
         FileExt::lock_shared(&access_lock)?;
         after_lock()?;
-        let generation = fs::read_to_string(self.directory.join("CURRENT"))?;
-        let generation = generation.trim();
-        if !valid_generation(generation) {
-            return Err(invalid("invalid CURRENT generation name"));
-        }
-        let directory = self.directory.join(generation);
-        if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
-            return Err(invalid("current generation must be a regular directory"));
-        }
-        let manifest: Manifest =
-            serde_json::from_slice(&fs::read(directory.join("snapshot.json"))?)?;
-        if manifest.version != INDEX_VERSION
-            || manifest.sqlite_schema != SCHEMA_VERSION
-            || manifest.analyzer != ANALYZER_VERSION
-        {
-            return Err(invalid(
-                "incompatible index or tokenizer version; run rebuild",
-            ));
-        }
+        let generation = current_generation(&self.directory)?.ok_or(SearchError::Missing)?;
         let fields = Fields::new();
-        let index = Index::open_in_dir(&directory)?;
-        if index.schema() != fields.schema {
-            return Err(invalid("incompatible index schema; run rebuild"));
-        }
-        register_analyzer(&index);
-        let reader = index.reader()?;
-        let searcher = reader.searcher();
-        if searcher.num_docs() != manifest.indexed_chunks as u64 {
-            return Err(invalid(
-                "index document count does not match its snapshot; run rebuild",
-            ));
-        }
-        drop(searcher);
+        let (manifest, index, reader) = open_generation(&self.directory.join(generation), &fields)?;
         // A stale database must not hide a corrupt or incompatible physical index.
         let snapshot = store.read_snapshot()?;
         if manifest.vault_root != snapshot.vault_root {
@@ -525,7 +550,6 @@ struct ValidatedIndex<'a> {
 struct Fields {
     schema: Schema,
     chunk_id: Field,
-    revision: Field,
     title: Field,
     text: Field,
     file_path: Field,
@@ -533,8 +557,7 @@ struct Fields {
 impl Fields {
     fn new() -> Self {
         let mut builder = Schema::builder();
-        let chunk_id = builder.add_i64_field("chunk_id", STORED);
-        let revision = builder.add_i64_field("revision", STORED);
+        let chunk_id = builder.add_i64_field("chunk_id", STORED | INDEXED);
         let options = TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
                 .set_tokenizer(TOKENIZER_NAME)
@@ -546,7 +569,6 @@ impl Fields {
         Self {
             schema: builder.build(),
             chunk_id,
-            revision,
             title,
             text,
             file_path,
@@ -701,39 +723,65 @@ struct PendingGeneration {
     published: bool,
 }
 
-fn prepare_generation(
-    directory: &Path,
-    state: &mut IndexState,
-    generation: &str,
-    after_register: impl FnOnce(),
-) -> Result<PendingGeneration> {
+fn prepare_generation(directory: &Path, generation: &str) -> Result<PendingGeneration> {
     let path = directory.join(generation);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Ok(_) => return Err(invalid("generation path already exists; retry rebuild")),
-        Err(error) => return Err(error.into()),
-    }
-    state.generations.insert(generation.into());
-    state.save(directory)?;
-    after_register();
-    if let Err(error) = fs::create_dir(&path) {
-        state.generations.remove(generation);
-        state.save(directory)?;
-        return Err(error.into());
-    }
-    let pending = PendingGeneration {
+    fs::create_dir(&path)?;
+    Ok(PendingGeneration {
         pointer: path.join("CURRENT.tmp"),
         path,
         published: false,
-    };
-    let mut owner = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(pending.path.join(GENERATION_OWNER))?;
-    owner.write_all(generation.as_bytes())?;
-    owner.sync_all()?;
-    sync_directory(&pending.path)?;
-    Ok(pending)
+    })
+}
+
+fn current_generation(directory: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(directory.join("CURRENT")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err(invalid("CURRENT must be a regular file"));
+        }
+        _ => {}
+    }
+    let current = fs::read_to_string(directory.join("CURRENT"))?;
+    let name = current.trim();
+    if !valid_generation(name) {
+        return Err(invalid("invalid CURRENT generation name"));
+    }
+    if !fs::symlink_metadata(directory.join(name))?
+        .file_type()
+        .is_dir()
+    {
+        return Err(invalid("current generation must be a regular directory"));
+    }
+    Ok(Some(name.to_owned()))
+}
+
+// Shared physical checks; callers separately verify the appropriate SQLite fingerprint.
+fn open_generation(
+    directory: &Path,
+    fields: &Fields,
+) -> Result<(Manifest, Index, tantivy::IndexReader)> {
+    let manifest: Manifest = serde_json::from_slice(&fs::read(directory.join("snapshot.json"))?)?;
+    if manifest.version != INDEX_VERSION
+        || manifest.sqlite_schema != SCHEMA_VERSION
+        || manifest.analyzer != ANALYZER_VERSION
+    {
+        return Err(invalid(
+            "incompatible index or tokenizer version; run rebuild",
+        ));
+    }
+    let index = Index::open_in_dir(directory)?;
+    if index.schema() != fields.schema {
+        return Err(invalid("incompatible index schema; run rebuild"));
+    }
+    register_analyzer(&index);
+    let reader = index.reader()?;
+    if reader.searcher().num_docs() != manifest.indexed_chunks as u64 {
+        return Err(invalid(
+            "index document count does not match its snapshot; run rebuild",
+        ));
+    }
+    Ok((manifest, index, reader))
 }
 
 // Never remove this file: replacing it would let processes lock different file identities.
@@ -744,54 +792,6 @@ fn open_index_lock(directory: &Path) -> io::Result<File> {
 fn sync_directory(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(directory)?.sync_all()?;
-    Ok(())
-}
-
-// Called with both the rebuild and exclusive reader locks held. Also recovers crash leftovers.
-fn cleanup_generations(directory: &Path, current: &str, state: &mut IndexState) -> Result<()> {
-    // Persist CURRENT before removing its predecessor on filesystems that support directory sync.
-    sync_directory(directory)?;
-    let obsolete = state
-        .generations
-        .iter()
-        .filter(|name| String::as_str(name) != current)
-        .cloned()
-        .collect::<Vec<_>>();
-    for name in obsolete {
-        let path = directory.join(&name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_dir() => {
-                let owner = path.join(GENERATION_OWNER);
-                match fs::symlink_metadata(&owner) {
-                    Ok(metadata)
-                        if metadata.file_type().is_file()
-                            && fs::read_to_string(&owner)? == name =>
-                    {
-                        fs::remove_dir_all(&path)?
-                    }
-                    // A crash between mkdir and writing the receipt can leave only an empty directory.
-                    // Never recursively delete an unmarked directory, even if it was reserved in state.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => fs::remove_dir(&path)?,
-                    Ok(_) => {
-                        return Err(invalid(format!(
-                            "generation ownership receipt does not match: {name}"
-                        )));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                return Err(invalid(format!(
-                    "registered generation is not a regular directory: {name}"
-                )));
-            }
-            Err(error) => return Err(error.into()),
-        }
-        state.generations.remove(&name);
-    }
-    sync_directory(directory)?;
-    state.save(directory)?;
     Ok(())
 }
 
@@ -860,42 +860,37 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_retains_only_current_and_recovers_crash_leftovers() {
+    fn rebuild_replaces_only_previous_and_ignores_legacy_bookkeeping() {
         let f = Fixture::new();
         let mut store = f.store();
         let index = f.index();
         index.rebuild(&mut store).unwrap();
-        let mut state = IndexState::load(&index.directory).unwrap();
-        state.generations.insert("generation-abandoned".into());
-        state.save(&index.directory).unwrap();
+        assert!(!index.directory.join("INDEX_STATE.json").exists());
         let abandoned = index.directory.join("generation-abandoned");
         fs::create_dir(&abandoned).unwrap();
-        fs::write(abandoned.join(GENERATION_OWNER), "generation-abandoned").unwrap();
-        fs::write(abandoned.join("partial-index"), "partial").unwrap();
-        let pointer = abandoned.join("CURRENT.tmp");
-        fs::write(&pointer, "generation-abandoned").unwrap();
-        let unrelated = index.directory.join("notes");
-        fs::create_dir(&unrelated).unwrap();
-        fs::write(unrelated.join("keep"), "keep").unwrap();
-        fs::write(index.directory.join("CURRENT-user.tmp"), "keep").unwrap();
+        fs::write(abandoned.join("partial"), "leftover").unwrap();
+        fs::write(index.directory.join("INDEX_STATE.json"), "{broken").unwrap();
         for _ in 0..3 {
-            let previous = fs::read_to_string(index.directory.join("CURRENT")).unwrap();
+            let previous = current_generation(&index.directory).unwrap().unwrap();
             let summary = index.rebuild(&mut store).unwrap();
-            assert!(!index.directory.join(previous.trim()).exists());
-            let remaining = fs::read_dir(&index.directory)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| valid_generation(name))
-                .collect::<Vec<_>>();
-            assert_eq!(remaining, vec![summary.generation]);
+            assert!(!index.directory.join(previous).exists());
+            assert!(
+                !index
+                    .directory
+                    .join(summary.generation)
+                    .join(".fastervault-generation")
+                    .exists()
+            );
             assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
         }
-        assert!(!abandoned.exists());
-        assert!(!pointer.exists());
-        assert_eq!(fs::read_to_string(unrelated.join("keep")).unwrap(), "keep");
-        assert!(index.directory.join("CURRENT-user.tmp").exists());
-        assert!(index.directory.join("READERS.lock").exists());
-        assert!(index.directory.join("REBUILD.lock").exists());
+        assert_eq!(
+            fs::read_to_string(abandoned.join("partial")).unwrap(),
+            "leftover"
+        );
+        assert_eq!(
+            fs::read_to_string(index.directory.join("INDEX_STATE.json")).unwrap(),
+            "{broken"
+        );
     }
 
     #[test]
@@ -968,103 +963,28 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_state_does_not_block_search_but_invalid_current_is_rejected() {
+    fn invalid_current_cannot_be_searched_or_replaced() {
         let f = Fixture::new();
         let mut store = f.store();
         let index = f.index();
         let old = index.rebuild(&mut store).unwrap().generation;
-        fs::write(index.directory.join(STATE_FILE), "{broken").unwrap();
-        assert!(index.rebuild(&mut store).is_err());
-        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
-        assert_eq!(
-            fs::read_to_string(index.directory.join(STATE_FILE)).unwrap(),
-            "{broken"
-        );
-        assert!(index.directory.join(&old).exists());
-        let state = IndexState {
-            version: 1,
-            purpose: "fastervault-search".into(),
-            vault_root: fs::canonicalize(&f.vault).unwrap().to_str().unwrap().into(),
-            generations: BTreeSet::new(),
-        };
-        state.save(&index.directory).unwrap();
-        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
-        fs::remove_file(index.directory.join(STATE_FILE)).unwrap();
-        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
-        assert!(!index.directory.join(STATE_FILE).exists());
-        fs::write(index.directory.join("CURRENT"), "../outside").unwrap();
-        assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
-        fs::write(index.directory.join("CURRENT"), "generation-user").unwrap();
-        assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
-        assert!(index.directory.join(&old).exists());
+        for name in ["../outside", "generation-missing", ""] {
+            fs::write(index.directory.join("CURRENT"), name).unwrap();
+            assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+            assert!(index.rebuild(&mut store).is_err());
+            assert!(index.directory.join(&old).exists());
+        }
     }
 
     #[test]
-    fn missing_reservations_and_empty_pre_receipt_directories_are_recovered() {
+    fn build_directory_collision_preserves_existing_data() {
         let f = Fixture::new();
-        let mut store = f.store();
         let index = f.index();
-        index.rebuild(&mut store).unwrap();
-        let mut state = IndexState::load(&index.directory).unwrap();
-        state
-            .generations
-            .extend(["generation-missing".into(), "generation-empty".into()]);
-        state.save(&index.directory).unwrap();
-        fs::create_dir(index.directory.join("generation-empty")).unwrap();
-        let current = index.rebuild(&mut store).unwrap().generation;
-        assert_eq!(
-            IndexState::load(&index.directory).unwrap().generations,
-            BTreeSet::from([current])
-        );
-        assert!(!index.directory.join("generation-empty").exists());
-    }
-
-    #[test]
-    fn reserved_name_without_receipt_never_deletes_user_data() {
-        let f = Fixture::new();
-        let mut store = f.store();
-        let index = f.index();
-        index.rebuild(&mut store).unwrap();
-        let mut state = IndexState::load(&index.directory).unwrap();
-        state.generations.insert("generation-collision".into());
-        state.save(&index.directory).unwrap();
-        let collision = index.directory.join("generation-collision");
-        fs::create_dir(&collision).unwrap();
-        fs::write(collision.join("valuable.md"), "keep").unwrap();
-        let error = index.rebuild(&mut store).unwrap_err().to_string();
-        assert!(error.contains("was published"));
-        assert_eq!(
-            fs::read_to_string(collision.join("valuable.md")).unwrap(),
-            "keep"
-        );
-        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn mkdir_collision_retracts_reservation_and_preserves_existing_data() {
-        let f = Fixture::new();
-        let mut store = f.store();
-        let index = f.index();
-        index.rebuild(&mut store).unwrap();
-        let mut state = IndexState::load(&index.directory).unwrap();
         let path = index.directory.join("generation-collision");
-        let result =
-            prepare_generation(&index.directory, &mut state, "generation-collision", || {
-                fs::create_dir(&path).unwrap();
-                fs::write(path.join("valuable.md"), "keep").unwrap();
-            });
-        assert!(result.is_err());
-        assert!(
-            !IndexState::load(&index.directory)
-                .unwrap()
-                .generations
-                .contains("generation-collision")
-        );
-        index.rebuild(&mut store).unwrap();
-        assert_eq!(
-            fs::read_to_string(path.join("valuable.md")).unwrap(),
-            "keep"
-        );
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("keep"), "keep").unwrap();
+        assert!(prepare_generation(&index.directory, "generation-collision").is_err());
+        assert_eq!(fs::read_to_string(path.join("keep")).unwrap(), "keep");
     }
 
     #[test]
@@ -1079,7 +999,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_into_vault_is_rejected_and_registered_symlink_is_not_followed() {
+    fn vault_index_paths_and_symlink_current_are_rejected() {
         let f = Fixture::new();
         let mut store = f.store();
         let alias = f.root.join("alias");
@@ -1091,23 +1011,16 @@ mod tests {
         );
         assert!(!f.vault.join("index").exists());
         let index = f.index();
-        index.rebuild(&mut store).unwrap();
-        let mut state = IndexState::load(&index.directory).unwrap();
-        state.generations.insert("generation-alias".into());
-        state.save(&index.directory).unwrap();
+        let old = index.rebuild(&mut store).unwrap().generation;
         std::os::unix::fs::symlink(&f.vault, index.directory.join("generation-alias")).unwrap();
-        assert!(
-            index
-                .rebuild(&mut store)
-                .unwrap_err()
-                .to_string()
-                .contains("was published")
-        );
+        fs::write(index.directory.join("CURRENT"), "generation-alias").unwrap();
+        assert!(index.rebuild(&mut store).is_err());
+        assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+        assert!(index.directory.join(old).exists());
         assert_eq!(
             fs::read_to_string(f.vault.join("note.md")).unwrap(),
             "alpha"
         );
-        assert!(index.directory.join("generation-alias").is_symlink());
     }
 
     #[cfg(unix)]
@@ -1118,12 +1031,12 @@ mod tests {
         let mut store = f.store();
         let index = f.index();
         index.rebuild(&mut store).unwrap();
-        let state = fs::read(index.directory.join(STATE_FILE)).unwrap();
+        let current = fs::read(index.directory.join("CURRENT")).unwrap();
         fs::set_permissions(&index.directory, fs::Permissions::from_mode(0o500)).unwrap();
         let result = index.search(&mut store, "alpha", 5, &[]);
         fs::set_permissions(&index.directory, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(result.unwrap().len(), 1);
-        assert_eq!(fs::read(index.directory.join(STATE_FILE)).unwrap(), state);
+        assert_eq!(fs::read(index.directory.join("CURRENT")).unwrap(), current);
         fs::remove_file(index.directory.join("READERS.lock")).unwrap();
         assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
         assert!(!index.directory.join("READERS.lock").exists());
@@ -1131,32 +1044,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn cleanup_failure_reports_publication_and_can_be_retried() {
+    fn removal_failure_keeps_new_index_without_retrying_the_leftover() {
         use std::os::unix::fs::PermissionsExt;
         let f = Fixture::new();
         let mut store = f.store();
         let index = f.index();
         let old = index.rebuild(&mut store).unwrap().generation;
-        let mut state = IndexState::load(&index.directory).unwrap();
-        state.generations.insert("generation-blocked".into());
-        state.save(&index.directory).unwrap();
-        let blocked = index.directory.join("generation-blocked");
-        fs::create_dir(&blocked).unwrap();
-        fs::write(blocked.join(GENERATION_OWNER), "generation-blocked").unwrap();
-        fs::write(blocked.join("leftover"), "partial").unwrap();
+        let blocked = index.directory.join(&old);
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
         let result = index.rebuild(&mut store);
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
         let error = result.unwrap_err().to_string();
         assert!(error.contains("was published"), "{error}");
-        assert!(error.contains("cleanup failed"), "{error}");
-        let current = fs::read_to_string(index.directory.join("CURRENT")).unwrap();
-        assert_ne!(current.trim(), old);
-        assert!(index.directory.join(current.trim()).is_dir());
+        assert!(error.contains("old index removal failed"), "{error}");
+        assert!(error.contains("manually"), "{error}");
+        let current = current_generation(&index.directory).unwrap().unwrap();
+        assert_ne!(current, old);
         assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
         index.rebuild(&mut store).unwrap();
-        assert!(!blocked.exists());
-        assert!(!index.directory.join(old).exists());
+        assert!(!index.directory.join(current).exists());
+        assert!(blocked.exists());
+    }
+
+    #[test]
+    fn unchanged_delta_keeps_generation_and_does_not_wait_for_readers() {
+        let f = Fixture::new();
+        let mut store = f.store();
+        let index = f.index();
+        let generation = index.rebuild(&mut store).unwrap().generation;
+        let access = open_index_lock(&index.directory).unwrap();
+        FileExt::lock_shared(&access).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let delta = store.import_delta(&f.vault, &[]).unwrap();
+                tx.send(index.apply_changes(&mut store, &delta.changes))
+                    .unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(10));
+            drop(access);
+            task.join().unwrap();
+            assert_eq!(result.unwrap().unwrap().generation, generation);
+        });
+        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
     }
 
     #[cfg(unix)]
@@ -1238,5 +1168,7 @@ mod tests {
         );
         assert!(!index.directory.join("CURRENT").exists());
         assert!(index.search(&mut store, "alpha", 5, &[]).is_err());
+        index.rebuild(&mut store).unwrap();
+        assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);
     }
 }

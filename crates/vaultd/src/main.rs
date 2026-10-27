@@ -1,15 +1,17 @@
 mod config;
-mod http;
 
 use axum::Router;
 use clap::Parser;
 use config::load_config;
-use http::build_router;
-use std::{error::Error, future::Future, io, path::PathBuf, process::ExitCode};
+use std::{error::Error, future::Future, io, path::PathBuf, process::ExitCode, sync::Arc};
 use tokio::net::TcpListener;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use vaultd::service::VaultService;
+use vaultd::http::build_router;
+use vaultd::{
+    qdrant::{QdrantConfig, QdrantStore},
+    service::VaultService,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "vaultd", version, about = "FasterVault local daemon")]
@@ -17,6 +19,10 @@ struct Cli {
     /// Path to the TOML configuration file.
     #[arg(long, value_name = "FILE")]
     config: PathBuf,
+
+    /// Separate Qdrant Cloud credentials file.
+    #[arg(long, value_name = "FILE")]
+    qdrant_config: PathBuf,
 }
 
 #[tokio::main]
@@ -59,7 +65,9 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     info!(vault_path = %config.vault_path.display(), "vault configured");
 
-    let service = VaultService::open(&config.vault_path, &config.data_dir)?;
+    let qdrant_config = QdrantConfig::load(&cli.qdrant_config)?;
+    let vectors = Arc::new(QdrantStore::new(&qdrant_config)?);
+    let service = VaultService::open(&config.vault_path, &config.data_dir, vectors).await?;
     let app = build_router(service);
 
     // Bind the listener only after the configuration has been validated.

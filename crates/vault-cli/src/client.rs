@@ -2,7 +2,7 @@ use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
 use serde::de::DeserializeOwned;
 use std::{error::Error, fmt, net::SocketAddr, time::Duration};
 use vault_core::{
-    ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus,
+    ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchMode, SearchRequest, ServiceStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -146,7 +146,11 @@ impl DaemonClient {
                 .post(format!("{}/v1/search", self.base_url))
                 .json(request),
             "search",
-            REQUEST_TIMEOUT,
+            if request.mode == SearchMode::Semantic {
+                Duration::from_secs(35)
+            } else {
+                REQUEST_TIMEOUT
+            },
         )
         .await
     }
