@@ -1,9 +1,10 @@
 use crate::{
     files::resolve_path as resolve_index_path,
-    storage::{ChunkChanges, ReadSnapshot, SCHEMA_VERSION, SqliteStore, StoreError},
+    storage::{ChunkChanges, PendingUpdate, ReadSnapshot, SCHEMA_VERSION, SqliteStore, StoreError},
 };
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
     error::Error,
@@ -28,7 +29,7 @@ use tantivy::{
 use tantivy_jieba::JiebaTokenizer;
 use vault_core::{RebuildSummary, SearchHit};
 
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 const ANALYZER_VERSION: &str = "jieba-search-unicode-words-lower-v1";
 const TOKENIZER_NAME: &str = "vault_bilingual";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -122,6 +123,7 @@ impl SearchIndex {
     }
 
     pub fn rebuild(&self, store: &mut SqliteStore) -> Result<RebuildSummary> {
+        let _guard = store.standalone_build_guard()?;
         self.rebuild_with_hook(store, || Ok(()))
     }
 
@@ -130,7 +132,101 @@ impl SearchIndex {
         store: &mut SqliteStore,
         changes: &ChunkChanges,
     ) -> Result<RebuildSummary> {
-        self.build(store, Some(changes), || Ok(()))
+        let _guard = store.standalone_build_guard()?;
+        self.build(store, Some(changes), None, || Ok(()))
+    }
+
+    pub(crate) fn apply_pending(
+        &self,
+        store: &mut SqliteStore,
+        pending: &PendingUpdate,
+    ) -> Result<RebuildSummary> {
+        let snapshot = store.read_snapshot()?;
+        if snapshot.vault_root != pending.vault_root
+            || snapshot.fingerprint != pending.outcome.changes.after
+        {
+            return Err(invalid("pending target does not match SQLite"));
+        }
+        drop(snapshot);
+        if let Some(name) = current_generation(&self.directory)? {
+            let fields = Fields::new();
+            let (manifest, _, _) = open_generation(&self.directory.join(name), &fields)?;
+            if manifest.fingerprint == pending.outcome.changes.after {
+                let target = self.validate_target(store)?;
+                let receipt = self
+                    .directory
+                    .join(format!(".{}.build", pending.generation()));
+                match fs::symlink_metadata(&receipt) {
+                    Ok(metadata)
+                        if metadata.file_type().is_dir()
+                            && fs::read_dir(&receipt)
+                                .is_ok_and(|mut entries| entries.next().is_none()) =>
+                    {
+                        if let Err(error) = fs::remove_dir(&receipt) {
+                            tracing::warn!(%error, "Index validated; remove its leftover build receipt manually");
+                        }
+                    }
+                    Ok(_) => tracing::warn!(
+                        "Index validated; unexpected build receipt left for manual inspection"
+                    ),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "Index validated; cannot inspect leftover build receipt")
+                    }
+                }
+                return Ok(target);
+            }
+            if Some(&manifest.fingerprint) != pending.outcome.changes.before.as_ref() {
+                return Err(SearchError::Stale);
+            }
+        } else if pending.outcome.changes.before.is_some() {
+            return Err(invalid(
+                "missing CURRENT for an existing snapshot; the saved delta cannot reconstruct a lost index",
+            ));
+        }
+        let result = self.build(
+            store,
+            Some(&pending.outcome.changes),
+            Some(&pending.generation()),
+            || Ok(()),
+        )?;
+        self.validate_target(store)?;
+        Ok(result)
+    }
+
+    pub(crate) fn validate_startup(
+        &self,
+        store: &mut SqliteStore,
+        pending: Option<&PendingUpdate>,
+    ) -> Result<()> {
+        if let Some(pending) = pending {
+            if let Some(name) = current_generation(&self.directory)? {
+                let (manifest, _, _) = open_generation(&self.directory.join(name), &Fields::new())?;
+                if manifest.vault_root != pending.vault_root {
+                    return Err(invalid("index belongs to another Vault"));
+                }
+                if manifest.fingerprint == pending.outcome.changes.after {
+                    self.validate_target(store)?;
+                } else if Some(&manifest.fingerprint) != pending.outcome.changes.before.as_ref() {
+                    return Err(SearchError::Stale);
+                }
+            } else if pending.outcome.changes.before.is_some() {
+                return Err(SearchError::Missing);
+            }
+        } else {
+            self.is_ready(store)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_target(&self, store: &mut SqliteStore) -> Result<RebuildSummary> {
+        let view = self.open_snapshot(store, || Ok(()))?;
+        validate_documents(&view.reader.searcher(), &view.fields, &view.snapshot.chunks)?;
+        Ok(RebuildSummary {
+            generation: current_generation(&self.directory)?.ok_or(SearchError::Missing)?,
+            indexed_chunks: view.snapshot.chunks.len(),
+            snapshot: view.snapshot.fingerprint.clone(),
+        })
     }
 
     fn rebuild_with_hook(
@@ -138,13 +234,14 @@ impl SearchIndex {
         store: &mut SqliteStore,
         after_build: impl FnOnce() -> Result<()>,
     ) -> Result<RebuildSummary> {
-        self.build(store, None, after_build)
+        self.build(store, None, None, after_build)
     }
 
     fn build(
         &self,
         store: &mut SqliteStore,
         changes: Option<&ChunkChanges>,
+        reserved_generation: Option<&str>,
         after_build: impl FnOnce() -> Result<()>,
     ) -> Result<RebuildSummary> {
         // Release the initial read transaction before the expensive index build.
@@ -163,7 +260,12 @@ impl SearchIndex {
                 Ok(mut entries) => {
                     if entries.any(|entry| {
                         entry.map_or(true, |e| {
-                            e.file_name() != "REBUILD.lock" && e.file_name() != "READERS.lock"
+                            let name = e.file_name();
+                            name != "REBUILD.lock"
+                                && name != "READERS.lock"
+                                && !reserved_generation.is_some_and(|g| {
+                                    name == g || name == format!(".{g}.build").as_str()
+                                })
                         })
                     }) {
                         return Err(invalid(
@@ -250,7 +352,12 @@ impl SearchIndex {
                 .as_nanos(),
             NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
         );
-        let mut pending = prepare_generation(&directory, &generation)?;
+        let generation = reserved_generation.unwrap_or(&generation).to_owned();
+        let mut pending = if reserved_generation.is_some() {
+            prepare_replay_generation(&directory, &generation)?
+        } else {
+            prepare_generation(&directory, &generation)?
+        };
         let path = &pending.path;
         let incremental = incremental_source.is_some();
         let index = if let Some((source, access)) = incremental_source {
@@ -286,6 +393,7 @@ impl SearchIndex {
         for stored in additions {
             let mut document = TantivyDocument::default();
             document.add_i64(fields.chunk_id, stored.chunk_id);
+            document.add_text(fields.chunk_hash, chunk_hash(stored));
             document.add_text(fields.title, stored.chunk.title.as_deref().unwrap_or(""));
             document.add_text(fields.text, &stored.chunk.text);
             document.add_text(fields.file_path, path_text(&stored.chunk.file_path)?);
@@ -308,6 +416,7 @@ impl SearchIndex {
         if reader.searcher().num_docs() != chunks.len() as u64 {
             return Err(invalid("built index has an unexpected document count"));
         }
+        validate_documents(&reader.searcher(), &fields, &chunks)?;
         drop(reader);
         drop(metadata);
         drop(index);
@@ -341,10 +450,9 @@ impl SearchIndex {
             }
             Ok(())
         })();
-        cleanup.map_err(|error| invalid(format!(
-            "index {generation} was published, but old index removal failed: {error}; inspect {} and remove leftover directories manually",
-            directory.display()
-        )))?;
+        if let Err(error) = cleanup {
+            tracing::warn!(%generation, %error, directory = %directory.display(), "Index published; old index removal failed, inspect leftover directories manually");
+        }
         Ok(RebuildSummary {
             generation,
             indexed_chunks: chunks.len(),
@@ -359,6 +467,7 @@ impl SearchIndex {
         limit: usize,
         requested: &[PathBuf],
     ) -> Result<Vec<SearchHit>> {
+        store.require_no_pending()?;
         self.search_with_hook(store, input, limit, requested, || Ok(()))
     }
 
@@ -448,6 +557,7 @@ impl SearchIndex {
         requested: &[PathBuf],
         query: impl FnOnce(&[PathBuf]) -> Result<Vec<(i64, f32)>>,
     ) -> Result<Vec<SearchHit>> {
+        store.require_no_pending()?;
         let view = self.open_snapshot(store, || Ok(()))?;
         let paths = selected_paths(&view.snapshot.files, requested)?;
         let files: Vec<_> = paths.iter().map(PathBuf::from).collect();
@@ -480,7 +590,10 @@ impl SearchIndex {
 
     /// Validates the same snapshot and index metadata used by search, without a fake query.
     pub fn is_ready(&self, store: &mut SqliteStore) -> Result<bool> {
-        match self.open_snapshot(store, || Ok(())) {
+        if store.has_pending()? {
+            return Ok(false);
+        }
+        match self.validate_target(store) {
             Ok(_) => Ok(true),
             Err(
                 SearchError::Missing
@@ -550,6 +663,7 @@ struct ValidatedIndex<'a> {
 struct Fields {
     schema: Schema,
     chunk_id: Field,
+    chunk_hash: Field,
     title: Field,
     text: Field,
     file_path: Field,
@@ -558,6 +672,7 @@ impl Fields {
     fn new() -> Self {
         let mut builder = Schema::builder();
         let chunk_id = builder.add_i64_field("chunk_id", STORED | INDEXED);
+        let chunk_hash = builder.add_text_field("chunk_hash", STORED);
         let options = TextOptions::default().set_indexing_options(
             TextFieldIndexing::default()
                 .set_tokenizer(TOKENIZER_NAME)
@@ -569,6 +684,7 @@ impl Fields {
         Self {
             schema: builder.build(),
             chunk_id,
+            chunk_hash,
             title,
             text,
             file_path,
@@ -721,6 +837,7 @@ struct PendingGeneration {
     path: PathBuf,
     pointer: PathBuf,
     published: bool,
+    receipt: Option<PathBuf>,
 }
 
 fn prepare_generation(directory: &Path, generation: &str) -> Result<PendingGeneration> {
@@ -730,7 +847,87 @@ fn prepare_generation(directory: &Path, generation: &str) -> Result<PendingGener
         pointer: path.join("CURRENT.tmp"),
         path,
         published: false,
+        receipt: None,
     })
+}
+
+// A pending record reserves one exact build path. Never scan or adopt other leftovers.
+fn prepare_replay_generation(directory: &Path, generation: &str) -> Result<PendingGeneration> {
+    let path = directory.join(generation);
+    let receipt = directory.join(format!(".{generation}.build"));
+    match fs::symlink_metadata(&receipt) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_dir() || fs::read_dir(&receipt)?.next().is_some() {
+                return Err(invalid(
+                    "invalid pending build receipt; inspect the directory manually",
+                ));
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_dir() => fs::remove_dir_all(&path)?,
+                Ok(_) => return Err(invalid("pending build path must be a regular directory")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&path).is_ok() {
+                return Err(invalid(
+                    "pending build path already exists without its receipt",
+                ));
+            }
+            // Atomic mkdir cannot leave a partially written ownership record on process exit.
+            fs::create_dir(&receipt)?;
+            sync_directory(directory)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let mut pending = prepare_generation(directory, generation)?;
+    pending.receipt = Some(receipt);
+    Ok(pending)
+}
+
+fn chunk_hash(stored: &vault_core::StoredChunk) -> String {
+    // Position and file revision come from SQLite; neither changes indexed content.
+    let bytes = serde_json::to_vec(&(
+        &stored.chunk.title,
+        &stored.chunk.text,
+        &stored.chunk.file_path,
+    ))
+    .expect("serializing chunk content cannot fail");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn validate_documents(
+    searcher: &tantivy::Searcher,
+    fields: &Fields,
+    chunks: &[vault_core::StoredChunk],
+) -> Result<()> {
+    let mut expected: HashMap<_, _> = chunks.iter().map(|c| (c.chunk_id, chunk_hash(c))).collect();
+    for (segment, reader) in searcher.segment_readers().iter().enumerate() {
+        for doc in reader.doc_ids_alive() {
+            let document: TantivyDocument =
+                searcher.doc(tantivy::DocAddress::new(segment as u32, doc))?;
+            let id = document
+                .get_first(fields.chunk_id)
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| invalid("index document has no chunk ID"))?;
+            let hash = document
+                .get_first(fields.chunk_hash)
+                .and_then(|v| v.as_str());
+            let expected_hash = expected
+                .remove(&id)
+                .ok_or_else(|| invalid("unexpected or duplicate indexed chunk ID"))?;
+            if Some(expected_hash.as_str()) != hash {
+                return Err(invalid(
+                    "index chunk identity or content does not match SQLite",
+                ));
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Err(invalid("index is missing SQLite chunks"));
+    }
+    Ok(())
 }
 
 fn current_generation(directory: &Path) -> Result<Option<String>> {
@@ -801,6 +998,9 @@ impl Drop for PendingGeneration {
             let _ = fs::remove_file(&self.pointer);
             let _ = fs::remove_dir_all(&self.path);
         }
+        if let Some(receipt) = &self.receipt {
+            let _ = fs::remove_dir(receipt);
+        }
     }
 }
 fn valid_generation(name: &str) -> bool {
@@ -856,6 +1056,89 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn replay_accepts_already_published_target_and_rejects_same_count_wrong_ids() {
+        let f = Fixture::new();
+        let mut store =
+            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let index = f.index();
+        store.import_pending(&f.vault, &[]).unwrap();
+        let pending = store.pending().unwrap().unwrap();
+        let first = index.apply_pending(&mut store, &pending).unwrap();
+        let receipt = index
+            .directory
+            .join(format!(".{}.build", pending.generation()));
+        fs::create_dir(&receipt).unwrap();
+        let retry = index.apply_pending(&mut store, &pending).unwrap();
+        assert!(!receipt.exists());
+        assert_eq!(first.generation, retry.generation);
+        assert!(store.has_pending().unwrap());
+        store.clear_pending(&pending).unwrap();
+        fs::write(f.vault.join("note.md"), "beta").unwrap();
+        store.import_pending(&f.vault, &[]).unwrap();
+        let pending = store.pending().unwrap().unwrap();
+        assert!(pending.outcome.changes.before.is_some());
+        let first = index.apply_pending(&mut store, &pending).unwrap();
+        assert_eq!(
+            first.generation,
+            index
+                .apply_pending(&mut store, &pending)
+                .unwrap()
+                .generation
+        );
+        let path = index.directory.join(&first.generation);
+        let physical = Index::open_in_dir(&path).unwrap();
+        register_analyzer(&physical);
+        let fields = Fields::new();
+        let mut writer = physical
+            .writer_with_num_threads::<TantivyDocument>(1, 50_000_000)
+            .unwrap();
+        writer.delete_all_documents().unwrap();
+        let mut wrong = TantivyDocument::default();
+        wrong.add_i64(fields.chunk_id, 9999);
+        wrong.add_text(fields.chunk_hash, "wrong");
+        wrong.add_text(fields.text, "alpha");
+        writer.add_document(wrong).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        assert!(index.apply_pending(&mut store, &pending).is_err());
+        assert!(store.has_pending().unwrap());
+    }
+
+    #[test]
+    fn replay_reclaims_only_its_reserved_build_and_preserves_unknown_files() {
+        for partial in [false, true] {
+            let f = Fixture::new();
+            let mut store =
+                SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+            let index = f.index();
+            store.import_pending(&f.vault, &[]).unwrap();
+            let pending = store.pending().unwrap().unwrap();
+            fs::create_dir_all(&index.directory).unwrap();
+            let generation = pending.generation();
+            let receipt = index.directory.join(format!(".{generation}.build"));
+            fs::create_dir(&receipt).unwrap();
+            if partial {
+                fs::create_dir(index.directory.join(&generation)).unwrap();
+                fs::write(
+                    index.directory.join(&generation).join("partial"),
+                    "unfinished",
+                )
+                .unwrap();
+            }
+            fs::write(index.directory.join("user-data"), "keep").unwrap();
+            assert!(index.apply_pending(&mut store, &pending).is_err());
+            assert_eq!(
+                fs::read_to_string(index.directory.join("user-data")).unwrap(),
+                "keep"
+            );
+            fs::remove_file(index.directory.join("user-data")).unwrap();
+            index.apply_pending(&mut store, &pending).unwrap();
+            assert!(!index.directory.join(&generation).join("partial").exists());
+            assert!(!receipt.exists());
         }
     }
 
@@ -1054,10 +1337,7 @@ mod tests {
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
         let result = index.rebuild(&mut store);
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("was published"), "{error}");
-        assert!(error.contains("old index removal failed"), "{error}");
-        assert!(error.contains("manually"), "{error}");
+        assert!(result.is_ok());
         let current = current_generation(&index.directory).unwrap().unwrap();
         assert_ne!(current, old);
         assert_eq!(index.search(&mut store, "alpha", 5, &[]).unwrap().len(), 1);

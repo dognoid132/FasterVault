@@ -8,17 +8,20 @@ use std::{
 
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vault_core::{ChunkChangeSummary, ImportSummary, NoteChunk, StoredChunk};
 
 use crate::{PreparedDocument, files::VaultFiles, prepare_documents};
 
-pub(crate) const SCHEMA_VERSION: i64 = 1;
+pub(crate) const SCHEMA_VERSION: i64 = 2;
 const APPLICATION_ID: i64 = 0x46564c54;
 const SCHEMA: &str = "
 CREATE TABLE metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    vault_root TEXT NOT NULL
+    vault_root TEXT NOT NULL,
+    service_managed INTEGER NOT NULL DEFAULT 0 CHECK (service_managed IN (0, 1)),
+    imported INTEGER NOT NULL DEFAULT 1 CHECK (imported IN (0, 1))
 );
 CREATE TABLE files (
     file_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,6 +41,10 @@ CREATE TABLE chunks (
     start_line INTEGER NOT NULL CHECK (start_line > 0),
     end_line INTEGER NOT NULL CHECK (end_line >= start_line),
     UNIQUE (file_id, ordinal)
+);
+CREATE TABLE pending_update (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    record TEXT NOT NULL
 );
 ";
 const SELECT_CHUNKS: &str = "
@@ -113,7 +120,8 @@ pub(crate) struct ReadSnapshot<'a> {
 }
 
 /// Committed chunk operations. Metadata-only edits keep their chunk identity.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChunkChanges {
     pub before: Option<String>,
     pub after: String,
@@ -121,11 +129,28 @@ pub struct ChunkChanges {
     pub deleted: Vec<i64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportOutcome {
     pub files: ImportSummary,
     pub chunks: ChunkChangeSummary,
     pub changes: ChunkChanges,
+}
+
+/// The exact committed work, independent of later edits to the source files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingUpdate {
+    pub format: u32,
+    pub vault_root: String,
+    pub files: Vec<PathBuf>,
+    pub outcome: ImportOutcome,
+}
+
+impl PendingUpdate {
+    pub fn generation(&self) -> String {
+        format!("generation-update-{}", self.outcome.changes.after)
+    }
 }
 
 /// Synchronous snapshot storage for one Vault, independent of CLI and HTTP.
@@ -133,6 +158,7 @@ pub struct SqliteStore {
     connection: Connection,
     database_path: PathBuf,
     writable: bool,
+    service_access: bool,
 }
 
 impl SqliteStore {
@@ -160,7 +186,7 @@ impl SqliteStore {
         let transaction = self.connection.transaction()?;
         let vault_root: String = transaction
             .query_row(
-                "SELECT vault_root FROM metadata WHERE singleton = 1",
+                "SELECT vault_root FROM metadata WHERE singleton = 1 AND imported = 1",
                 [],
                 |row| row.get(0),
             )
@@ -218,6 +244,7 @@ impl SqliteStore {
             connection,
             database_path,
             writable: true,
+            service_access: false,
         })
     }
 
@@ -233,6 +260,7 @@ impl SqliteStore {
             connection,
             database_path,
             writable: false,
+            service_access: false,
         })
     }
 
@@ -263,12 +291,38 @@ impl SqliteStore {
         requested: &[PathBuf],
         after_prepare: impl FnOnce(),
     ) -> Result<ImportOutcome> {
+        self.import_batch(root, requested, after_prepare, false)
+    }
+
+    pub(crate) fn import_pending(
+        &mut self,
+        root: &Path,
+        requested: &[PathBuf],
+    ) -> Result<ImportOutcome> {
+        self.import_batch(root, requested, || {}, true)
+    }
+
+    fn import_batch(
+        &mut self,
+        root: &Path,
+        requested: &[PathBuf],
+        after_prepare: impl FnOnce(),
+        persist: bool,
+    ) -> Result<ImportOutcome> {
         if !self.writable {
             return Err(StoreError::Invalid(
                 "cannot import through a read-only connection".into(),
             ));
         }
         let _guard = try_import_lock(&self.database_path)?;
+        if !persist {
+            self.require_standalone()?;
+        } else if !self.service_access {
+            return Err(StoreError::Invalid(
+                "pending imports require service ownership".into(),
+            ));
+        }
+        self.require_no_pending()?;
         let vault = VaultFiles::new(root)?;
         let root = path_text(vault.root())?.to_owned();
         let documents = prepare_documents(&vault, requested)?
@@ -282,6 +336,15 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending: bool =
+            transaction.query_row("SELECT EXISTS(SELECT 1 FROM pending_update)", [], |row| {
+                row.get(0)
+            })?;
+        if pending {
+            return Err(StoreError::Invalid(
+                "unfinished index update; run index to repair it first".into(),
+            ));
+        }
         let bound: Option<String> = transaction
             .query_row(
                 "SELECT vault_root FROM metadata WHERE singleton = 1",
@@ -290,7 +353,12 @@ impl SqliteStore {
             )
             .optional()?;
         let before_chunks = read_chunks(&transaction)?;
-        let before = if bound.is_some() {
+        let imported: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE imported = 1)",
+            [],
+            |row| row.get(0),
+        )?;
+        let before = if imported {
             Some(snapshot_identity(&transaction, &root, &before_chunks)?.0)
         } else {
             None
@@ -309,6 +377,7 @@ impl SqliteStore {
             }
             _ => {}
         }
+        transaction.execute("UPDATE metadata SET imported = 1 WHERE singleton = 1", [])?;
 
         let mut summary = ImportSummary::default();
         let mut chunk_summary = ChunkChangeSummary::default();
@@ -356,8 +425,7 @@ impl SqliteStore {
             .collect();
         chunk_summary.added = upsert.len() - chunk_summary.updated;
         chunk_summary.deleted = deleted.len() - chunk_summary.updated;
-        transaction.commit()?;
-        Ok(ImportOutcome {
+        let outcome = ImportOutcome {
             files: summary,
             chunks: chunk_summary,
             changes: ChunkChanges {
@@ -366,7 +434,163 @@ impl SqliteStore {
                 upsert,
                 deleted,
             },
-        })
+        };
+        if persist && outcome.changes.before.as_deref() != Some(outcome.changes.after.as_str()) {
+            let pending = PendingUpdate {
+                format: 1,
+                vault_root: root,
+                files: requested.to_vec(),
+                outcome: outcome.clone(),
+            };
+            transaction.execute(
+                "INSERT INTO pending_update (singleton, record) VALUES (1, ?1)",
+                [serde_json::to_string(&pending)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn open_service(path: &Path, root: &Path) -> Result<Self> {
+        let mut store = Self::open(path)?;
+        let _guard = try_import_lock(&store.database_path)?;
+        store.check_vault(root)?;
+        let transaction = store
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute("INSERT INTO metadata (singleton, vault_root, service_managed, imported) VALUES (1, ?1, 1, 0) ON CONFLICT(singleton) DO UPDATE SET service_managed = 1", [path_text(root)?])?;
+        transaction.commit()?;
+        store.service_access = true;
+        Ok(store)
+    }
+
+    pub(crate) fn require_standalone(&self) -> Result<()> {
+        let managed: Option<bool> = self
+            .connection
+            .query_row(
+                "SELECT service_managed FROM metadata WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if managed == Some(true) {
+            return Err(StoreError::Invalid("service-managed database: use vault index; examples require independent development storage".into()));
+        }
+        self.require_no_pending()
+    }
+
+    pub(crate) fn standalone_build_guard(&self) -> Result<ImportGuard> {
+        let guard = try_import_lock(&self.database_path)?;
+        self.require_standalone()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn require_no_pending(&self) -> Result<()> {
+        if self.has_pending()? {
+            return Err(StoreError::Invalid(
+                "unfinished index update; run index to repair it first".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_pending(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_row("SELECT EXISTS(SELECT 1 FROM pending_update)", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    pub(crate) fn pending(&mut self) -> Result<Option<PendingUpdate>> {
+        let record: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT record FROM pending_update WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let pending: PendingUpdate = serde_json::from_str(&record)?;
+        let snapshot = self.read_snapshot()?;
+        let changes = &pending.outcome.changes;
+        let fingerprint_valid = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        };
+        if pending.format != 1
+            || pending.vault_root != snapshot.vault_root
+            || changes.after != snapshot.fingerprint
+            || !fingerprint_valid(&changes.after)
+            || changes
+                .before
+                .as_ref()
+                .is_some_and(|v| !fingerprint_valid(v) || v == &changes.after)
+            || pending.outcome.files.total_chunks != snapshot.chunks.len()
+        {
+            return Err(StoreError::Invalid(
+                "pending update has incompatible format, Vault or target snapshot".into(),
+            ));
+        }
+        let current: HashMap<_, _> = snapshot.chunks.iter().map(|c| (c.chunk_id, c)).collect();
+        let mut seen = BTreeSet::new();
+        if changes
+            .upsert
+            .iter()
+            .any(|c| !seen.insert(c.chunk_id) || current.get(&c.chunk_id).copied() != Some(c))
+            || changes
+                .deleted
+                .iter()
+                .any(|id| *id <= 0 || !seen.insert(*id) || current.contains_key(id))
+            || pending.files.iter().any(|p| {
+                p.as_os_str().is_empty()
+                    || p.components().any(|c| {
+                        !matches!(
+                            c,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    })
+            })
+        {
+            return Err(StoreError::Invalid(
+                "pending update contains invalid chunk operations or file scope".into(),
+            ));
+        }
+        Ok(Some(pending))
+    }
+
+    pub(crate) fn clear_pending(&mut self, expected: &PendingUpdate) -> Result<()> {
+        if !self.service_access {
+            return Err(StoreError::Invalid(
+                "clearing pending requires service ownership".into(),
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let root = path_text(Path::new(&expected.vault_root))?;
+        let chunks = read_chunks(&transaction)?;
+        if snapshot_identity(&transaction, root, &chunks)?.0 != expected.outcome.changes.after {
+            return Err(StoreError::Invalid(
+                "SQLite changed before clearing pending update".into(),
+            ));
+        }
+        let count = transaction.execute(
+            "DELETE FROM pending_update WHERE singleton = 1 AND record = ?1",
+            [serde_json::to_string(expected)?],
+        )?;
+        if count != 1 {
+            return Err(StoreError::Invalid(
+                "pending update changed before completion".into(),
+            ));
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Lists stored chunks in deterministic path and source order.
@@ -430,7 +654,17 @@ fn database_path(path: &Path, writable: bool) -> Result<PathBuf> {
 }
 
 // The stable sidecar is never deleted: all connections must lock the same file identity.
-fn try_import_lock(path: &Path) -> Result<fs::File> {
+pub(crate) struct ImportGuard(fs::File);
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        // A concurrent child spawn can inherit the open file until exec closes it.
+        // Unlock explicitly rather than waiting for every duplicate to close.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn try_import_lock(path: &Path) -> Result<ImportGuard> {
     let mut name = path.as_os_str().to_os_string();
     name.push(".import.lock");
     let file = fs::OpenOptions::new()
@@ -440,7 +674,7 @@ fn try_import_lock(path: &Path) -> Result<fs::File> {
         .truncate(false)
         .open(PathBuf::from(name))?;
     match FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(ImportGuard(file)),
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
             Err(StoreError::ImportBusy(path.to_path_buf()))
         }
@@ -458,7 +692,7 @@ fn validate_schema(connection: &Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != SCHEMA_VERSION {
         return Err(StoreError::Invalid(format!(
-            "unsupported schema version {version}"
+            "unsupported schema version {version}; initialize a new data directory with an empty Qdrant collection; automatic migration is not supported"
         )));
     }
     let application_id: i64 =
@@ -467,7 +701,9 @@ fn validate_schema(connection: &Connection) -> Result<()> {
         return Err(StoreError::Invalid("unrecognized database format".into()));
     }
     // Also reject a versioned database whose required tables or fields are missing.
-    connection.prepare("SELECT singleton, vault_root FROM metadata LIMIT 0")?;
+    connection
+        .prepare("SELECT singleton, vault_root, service_managed, imported FROM metadata LIMIT 0")?;
+    connection.prepare("SELECT singleton, record FROM pending_update LIMIT 0")?;
     connection
         .prepare("SELECT file_path, content_hash, source_text, revision FROM files LIMIT 0")?;
     connection.prepare(&format!("{SELECT_CHUNKS} ORDER BY c.ordinal LIMIT 0"))?;
@@ -724,6 +960,120 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn import_guard_releases_lock_even_if_a_child_inherited_the_file_description() {
+        let f = Fixture::new();
+        let store = SqliteStore::open(&f.db).unwrap();
+        let guard = try_import_lock(&store.database_path).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        drop(guard);
+        let next = try_import_lock(&store.database_path).unwrap();
+        drop(next);
+        drop(inherited);
+    }
+
+    #[test]
+    fn pending_commit_survives_reopen_and_refuses_replacement() {
+        let f = Fixture::new();
+        let mut store =
+            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        store.import_pending(&f.vault, &[]).unwrap();
+        let original = store.pending().unwrap().unwrap();
+        fs::write(f.vault.join("note.md"), "later disk contents").unwrap();
+        assert!(store.import_pending(&f.vault, &[]).is_err());
+        drop(store);
+        let mut reopened =
+            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let pending = reopened.pending().unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        assert_eq!(pending.outcome.changes.upsert[0].chunk.text, "version 1");
+        reopened.clear_pending(&pending).unwrap();
+        assert!(!reopened.has_pending().unwrap());
+    }
+
+    #[test]
+    fn pending_insert_failure_rolls_back_snapshot_and_binding() {
+        let f = Fixture::new();
+        let mut store =
+            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER fail_pending BEFORE INSERT ON pending_update BEGIN SELECT RAISE(ABORT, 'injected pending failure'); END;").unwrap();
+        assert!(store.import_pending(&f.vault, &[]).is_err());
+        assert!(store.list().unwrap().is_empty());
+        assert!(!store.has_pending().unwrap());
+        assert!(matches!(
+            store.read_snapshot(),
+            Err(StoreError::NotImported)
+        ));
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_pending")
+            .unwrap();
+        store.import_pending(&f.vault, &[]).unwrap();
+        let pending = store.pending().unwrap().unwrap();
+        store.clear_pending(&pending).unwrap();
+        let before = store.list().unwrap();
+        fs::write(f.vault.join("note.md"), "version 2").unwrap();
+        store.connection.execute_batch("CREATE TRIGGER fail_pending BEFORE INSERT ON pending_update BEGIN SELECT RAISE(ABORT, 'injected pending failure'); END;").unwrap();
+        assert!(store.import_pending(&f.vault, &[]).is_err());
+        assert_eq!(store.list().unwrap(), before);
+        assert!(!store.has_pending().unwrap());
+    }
+
+    #[test]
+    fn metadata_and_empty_file_changes_are_pending_but_unchanged_import_is_not() {
+        let f = Fixture::new();
+        let mut store =
+            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        for text in ["version 1", "---\ntag: one\n---\nversion 1", ""] {
+            fs::write(f.vault.join("note.md"), text).unwrap();
+            store.import_pending(&f.vault, &[]).unwrap();
+            let pending = store.pending().unwrap().unwrap();
+            if text.starts_with("---") {
+                assert!(pending.outcome.changes.upsert.is_empty());
+            }
+            store.clear_pending(&pending).unwrap();
+            store.import_pending(&f.vault, &[]).unwrap();
+            assert!(!store.has_pending().unwrap());
+        }
+        fs::remove_file(f.vault.join("note.md")).unwrap();
+        store.import_pending(&f.vault, &[]).unwrap();
+        let pending = store.pending().unwrap().unwrap();
+        assert!(pending.outcome.changes.upsert.is_empty());
+        assert!(pending.outcome.changes.deleted.is_empty());
+        assert_eq!(pending.outcome.files.deleted, 1);
+    }
+
+    #[test]
+    fn invalid_pending_format_vault_or_target_is_never_replayed_or_overwritten() {
+        let f = Fixture::new();
+        let mut store =
+            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        store.import_pending(&f.vault, &[]).unwrap();
+        let original = store.pending().unwrap().unwrap();
+        for field in ["format", "vault", "target", "operations"] {
+            let mut pending = original.clone();
+            match field {
+                "format" => pending.format = 99,
+                "vault" => pending.vault_root = "/different/vault".into(),
+                "target" => pending.outcome.changes.after = "0".repeat(64),
+                _ => pending.outcome.changes.upsert[0].chunk.text = "tampered".into(),
+            }
+            store
+                .connection
+                .execute(
+                    "UPDATE pending_update SET record = ?1",
+                    [serde_json::to_string(&pending).unwrap()],
+                )
+                .unwrap();
+            assert!(store.pending().is_err());
+            assert!(store.import_pending(&f.vault, &[]).is_err());
+            assert!(store.has_pending().unwrap());
         }
     }
 

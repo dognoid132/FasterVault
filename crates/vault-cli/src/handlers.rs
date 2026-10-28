@@ -143,8 +143,12 @@ pub(crate) async fn handle_status(common: &CommonArgs, args: StatusArgs) -> Resu
             .map_err(|error| format!("cannot serialize status: {error}"))?
     } else {
         format!(
-            "service: {}\nversion: {}\nvault_path: {}\nindex_ready: {}",
-            status.service, status.version, status.vault_path, status.index_ready
+            "service: {}\nversion: {}\nvault_path: {}\nindex_ready: {}\nindex_state: {}",
+            status.service,
+            status.version,
+            status.vault_path,
+            status.index_ready,
+            status.index_state.as_str()
         )
     };
     print_output(&output)
