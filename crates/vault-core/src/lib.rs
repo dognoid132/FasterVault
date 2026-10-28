@@ -6,6 +6,27 @@ pub struct ServiceStatus {
     pub version: String,
     pub vault_path: String,
     pub index_ready: bool,
+    pub index_state: IndexState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexState {
+    Unindexed,
+    Updating,
+    NeedsRepair,
+    Ready,
+}
+
+impl IndexState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unindexed => "unindexed",
+            Self::Updating => "updating",
+            Self::NeedsRepair => "needs_repair",
+            Self::Ready => "ready",
+        }
+    }
 }
 
 /// A contiguous slice of the original Markdown, ready for later storage.
@@ -119,6 +140,7 @@ pub enum ErrorCode {
     IndexBusy,
     IndexMissing,
     IndexStale,
+    IndexRepairRequired,
     Internal,
 }
 

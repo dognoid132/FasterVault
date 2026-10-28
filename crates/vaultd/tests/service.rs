@@ -212,17 +212,29 @@ async fn bad_vault_scopes_and_queries_are_classified_without_writing() {
 }
 
 #[tokio::test]
-async fn readiness_revalidates_external_changes_and_corruption() {
+async fn managed_storage_rejects_bypass_and_corrupt_indexes_are_not_hidden() {
     let f = Fixture::new();
     f.write("a.md", "alpha");
     let service = f.service().await;
     service.index(f.index(&[])).await.unwrap();
     f.write("a.md", "beta");
-    // A disk edit alone does not change the committed snapshot.
     assert!(service.status().await.unwrap().index_ready);
-    SqliteStore::open(&f.data.join("metadata.sqlite"))
-        .unwrap()
-        .import(&f.vault, &[])
+    let mut store = SqliteStore::open(&f.data.join("metadata.sqlite")).unwrap();
+    assert!(
+        store
+            .import(&f.vault, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("service-managed")
+    );
+    assert!(
+        vaultd::search::SearchIndex::new(&f.data.join("tantivy"))
+            .rebuild(&mut store)
+            .is_err()
+    );
+    let connection = rusqlite::Connection::open(f.data.join("metadata.sqlite")).unwrap();
+    connection
+        .execute("UPDATE files SET revision = revision + 1", [])
         .unwrap();
     assert!(!service.status().await.unwrap().index_ready);
     assert_eq!(
@@ -233,36 +245,29 @@ async fn readiness_revalidates_external_changes_and_corruption() {
             .code(),
         ErrorCode::IndexStale
     );
-    // W07 allows startup but cannot recover a delta lost through an external import.
-    let restarted = f.service().await;
-    assert!(!restarted.status().await.unwrap().index_ready);
     assert_eq!(
-        restarted.index(f.index(&[])).await.unwrap_err().code(),
+        service.index(f.index(&[])).await.unwrap_err().code(),
         ErrorCode::IndexStale
     );
-    assert!(!restarted.status().await.unwrap().index_ready);
-    // A stale fingerprint must not hide physical corruption at the next startup.
-    f.write("b.md", "extra chunk");
-    SqliteStore::open(&f.data.join("metadata.sqlite"))
-        .unwrap()
-        .import(&f.vault, &[])
-        .unwrap();
     let name = fs::read_to_string(f.data.join("tantivy/CURRENT")).unwrap();
     fs::write(
         f.data.join("tantivy").join(name.trim()).join("meta.json"),
         "{broken",
     )
     .unwrap();
-    assert!(restarted.status().await.is_err());
+    assert!(service.status().await.is_err());
+    drop(store);
+    drop(connection);
+    drop(service);
     assert!(
-        VaultService::open(&f.vault, &f.data, Arc::new(FakeVectors::default()))
+        VaultService::open(&f.vault, &f.data, f.vectors.clone())
             .await
             .is_err()
     );
 }
 
 #[tokio::test]
-async fn rebuild_failure_reports_the_committed_import_and_releases_admission() {
+async fn corrupt_index_is_rejected_before_committing_new_sqlite_content() {
     let f = Fixture::new();
     f.write("a.md", "alpha");
     let service = f.service().await;
@@ -276,19 +281,25 @@ async fn rebuild_failure_reports_the_committed_import_and_releases_admission() {
         .join("snapshot.json");
     let saved = fs::read(&manifest).unwrap();
     fs::write(&manifest, "{broken").unwrap();
-    let error = service.index(f.index(&[])).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("rebuild failed (SQLite import already committed)")
-    );
-    assert_eq!(error.code(), ErrorCode::Internal);
-    fs::write(manifest, saved).unwrap();
-    assert!(!service.status().await.unwrap().index_ready);
-    // The gate was released, but the committed delta cannot be recovered in W07.
     assert_eq!(
         service.index(f.index(&[])).await.unwrap_err().code(),
-        ErrorCode::IndexStale
+        ErrorCode::Internal
+    );
+    assert_eq!(
+        SqliteStore::open_existing(&f.data.join("metadata.sqlite"))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .chunk
+            .text,
+        "alpha"
+    );
+    fs::write(manifest, saved).unwrap();
+    assert!(service.status().await.unwrap().index_ready);
+    service.index(f.index(&[])).await.unwrap();
+    assert_eq!(
+        service.search(f.search("beta", &[])).await.unwrap().len(),
+        1
     );
 }
 
@@ -378,13 +389,13 @@ async fn vectors_receive_only_changed_ids_and_semantic_hits_use_current_sqlite_p
         .chunk_id;
     let second = service.index(f.index(&[])).await.unwrap();
     assert_eq!(second.rebuild.generation, first.rebuild.generation);
-    assert_eq!(vectors.calls.lock().unwrap()[1], (vec![], vec![]));
+    assert_eq!(vectors.calls.lock().unwrap().len(), 1);
     f.write("a.md", "# A\nalpha longer\nextra line\n\n# B\nbeta\n");
     service.index(f.index(&["a.md"])).await.unwrap();
     {
         let calls = vectors.calls.lock().unwrap();
-        assert_eq!((calls[2].0.len(), calls[2].1.len()), (1, 1));
-        assert!(!calls[2].0.contains(&beta));
+        assert_eq!((calls[1].0.len(), calls[1].1.len()), (1, 1));
+        assert!(!calls[1].0.contains(&beta));
     }
     *vectors.hits.lock().unwrap() = Some(vec![(beta, 0.95)]);
     let mut request = f.search("相似含义", &["a.md", "b.md"]);
@@ -463,7 +474,7 @@ async fn vector_failure_is_not_success_and_does_not_publish_tantivy() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let error = service.index(f.index(&[])).await.unwrap_err();
     assert!(error.to_string().contains("vector"));
-    assert!(error.to_string().contains("incomplete"));
+    assert!(error.to_string().contains("run index again"));
     assert_eq!(fs::read(f.data.join("tantivy/CURRENT")).unwrap(), current);
     assert!(!service.status().await.unwrap().index_ready);
     assert_eq!(
@@ -478,10 +489,20 @@ async fn vector_failure_is_not_success_and_does_not_publish_tantivy() {
     vectors
         .fail_apply
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    // W07 reports the lost delta; it must not claim recovery by publishing an empty delta.
     assert_eq!(
-        service.index(f.index(&[])).await.unwrap_err().code(),
-        ErrorCode::IndexStale
+        service
+            .search(f.search("alpha", &[]))
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::IndexRepairRequired
+    );
+    let retry = service.index(f.index(&[])).await.unwrap();
+    assert_eq!(retry.import.updated, 0);
+    assert_eq!(retry.import.unchanged, 1);
+    assert_eq!(
+        service.search(f.search("beta", &[])).await.unwrap().len(),
+        1
     );
 }
 
@@ -544,7 +565,7 @@ async fn emptied_vectors_are_rejected_before_importing_new_file_content() {
 }
 
 #[tokio::test]
-async fn partial_first_upload_cannot_be_reported_as_complete_after_restart() {
+async fn partial_first_upload_is_repaired_after_restart() {
     use std::sync::atomic::Ordering::SeqCst;
     let f = Fixture::new();
     f.write("a.md", "# One\nalpha\n# Two\nbeta\n# Three\ngamma\n");
@@ -557,9 +578,10 @@ async fn partial_first_upload_cannot_be_reported_as_complete_after_restart() {
     let reopened = f.service().await;
     assert!(!reopened.status().await.unwrap().index_ready);
     let calls = f.vectors.calls.lock().unwrap().len();
-    assert!(reopened.index(f.index(&[])).await.is_err());
-    assert_eq!(f.vectors.calls.lock().unwrap().len(), calls);
-    assert!(!reopened.status().await.unwrap().index_ready);
+    reopened.index(f.index(&[])).await.unwrap();
+    assert_eq!(f.vectors.calls.lock().unwrap().len(), calls + 1);
+    assert_eq!(f.vectors.points.lock().unwrap().len(), 3);
+    assert!(reopened.status().await.unwrap().index_ready);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -653,7 +675,7 @@ async fn empty_vault_can_be_indexed_populated_and_cleared_again() {
 }
 
 #[tokio::test]
-async fn missing_first_publication_cannot_turn_a_lost_delta_into_success() {
+async fn failed_first_publication_replays_the_saved_delta() {
     let f = Fixture::new();
     f.write("a.md", "alpha");
     let vectors = Arc::new(FakeVectors::default());
@@ -668,7 +690,329 @@ async fn missing_first_publication_cannot_turn_a_lost_delta_into_success() {
     vectors
         .fail_apply
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let error = service.index(f.index(&[])).await.unwrap_err();
-    assert!(error.to_string().contains("fresh local storage"));
-    assert!(!f.data.join("tantivy/CURRENT").exists());
+    let result = service.index(f.index(&[])).await.unwrap();
+    assert_eq!(result.import.unchanged, 1);
+    assert!(f.data.join("tantivy/CURRENT").exists());
+    assert!(service.status().await.unwrap().index_ready);
+}
+
+#[tokio::test]
+async fn pending_restart_is_offline_and_recovery_uses_saved_text_before_latest_edits() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use vault_core::IndexState;
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    f.write("b.md", "other");
+    let service = f.service().await;
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        IndexState::Unindexed
+    );
+    service.index(f.index(&[])).await.unwrap();
+    f.write("a.md", "bravo");
+    f.vectors.fail_apply.store(true, SeqCst);
+    assert!(service.index(f.index(&["a.md"])).await.is_err());
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        IndexState::NeedsRepair
+    );
+    for mode in [
+        vault_core::SearchMode::Keyword,
+        vault_core::SearchMode::Semantic,
+    ] {
+        let mut request = f.search("alpha", &[]);
+        request.mode = mode;
+        assert_eq!(
+            service.search(request).await.unwrap_err().code(),
+            ErrorCode::IndexRepairRequired
+        );
+    }
+    drop(service);
+    f.write("a.md", "charlie");
+    f.vectors.fail_connect.store(true, SeqCst);
+    let service = f.service().await;
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        IndexState::NeedsRepair
+    );
+    assert!(service.index(f.index(&["a.md"])).await.is_err());
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        IndexState::NeedsRepair
+    );
+    f.vectors.fail_apply.store(false, SeqCst);
+    f.vectors.fail_connect.store(false, SeqCst);
+    let start = f.vectors.uploads.lock().unwrap().len();
+    let response = service.index(f.index(&["a.md"])).await.unwrap();
+    assert_eq!(response.import.updated, 1);
+    {
+        let uploads = f.vectors.uploads.lock().unwrap();
+        assert_eq!(uploads[start][0].chunk.text, "bravo");
+        assert_eq!(uploads[start + 1][0].chunk.text, "charlie");
+    }
+    assert_eq!(
+        service
+            .search(f.search("charlie", &[]))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        service
+            .search(f.search("bravo", &[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        IndexState::Ready
+    );
+}
+
+#[tokio::test]
+async fn previous_scope_is_repaired_even_when_current_request_selects_another_file() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    f.write("b.md", "beta");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    f.write("a.md", "bravo");
+    f.vectors.fail_apply.store(true, SeqCst);
+    assert!(service.index(f.index(&["a.md"])).await.is_err());
+    f.write("a.md", "charlie");
+    f.write("b.md", "delta");
+    f.vectors.fail_apply.store(false, SeqCst);
+    let result = service.index(f.index(&["b.md"])).await.unwrap();
+    assert_eq!(result.import.updated, 1);
+    assert_eq!(
+        service
+            .search(f.search("bravo", &["a.md"]))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        service
+            .search(f.search("charlie", &[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service
+            .search(f.search("delta", &["b.md"]))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    service.index(f.index(&["a.md"])).await.unwrap();
+    assert_eq!(
+        service
+            .search(f.search("charlie", &[]))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn partial_second_batch_and_false_success_keep_pending_until_verified() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = Fixture::new();
+    f.write(
+        "a.md",
+        &(0..66)
+            .map(|i| format!("# Section {i}\ntext {i}\n"))
+            .collect::<String>(),
+    );
+    let service = f.service().await;
+    f.vectors.fail_after_batch.store(true, SeqCst);
+    assert!(service.index(f.index(&[])).await.is_err());
+    assert_eq!(f.vectors.points.lock().unwrap().len(), 64);
+    service.index(f.index(&[])).await.unwrap();
+    assert_eq!(f.vectors.points.lock().unwrap().len(), 66);
+    f.write("a.md", "changed");
+    f.vectors.skip_delete.store(true, SeqCst);
+    assert!(service.index(f.index(&[])).await.is_err());
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        vault_core::IndexState::NeedsRepair
+    );
+    f.vectors.skip_delete.store(false, SeqCst);
+    service.index(f.index(&[])).await.unwrap();
+    assert_eq!(f.vectors.points.lock().unwrap().len(), 1);
+    f.write("a.md", "changed again");
+    f.vectors.skip_upsert.store(true, SeqCst);
+    assert!(service.index(f.index(&[])).await.is_err());
+    f.vectors.skip_upsert.store(false, SeqCst);
+    service.index(f.index(&[])).await.unwrap();
+    assert_eq!(
+        service.search(f.search("again", &[])).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admitted_update_waits_for_existing_search_and_rejects_new_work_after_cancellation() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    f.vectors.pause_search.store(true, SeqCst);
+    let mut query = f.search("anything", &[]);
+    query.mode = vault_core::SearchMode::Semantic;
+    let copy = service.clone();
+    let search = tokio::spawn(async move { copy.search(query).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        f.vectors.entered.notified(),
+    )
+    .await
+    .unwrap();
+    f.write("a.md", "beta");
+    let copy = service.clone();
+    let request = f.index(&[]);
+    let writer = tokio::spawn(async move { copy.index(request).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while service.status().await.unwrap().index_state != vault_core::IndexState::Updating {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        service.index(f.index(&[])).await.unwrap_err().code(),
+        ErrorCode::IndexBusy
+    );
+    assert_eq!(
+        service
+            .search(f.search("alpha", &[]))
+            .await
+            .unwrap_err()
+            .code(),
+        ErrorCode::IndexBusy
+    );
+    assert_eq!(
+        SqliteStore::open_existing(&f.data.join("metadata.sqlite"))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .chunk
+            .text,
+        "alpha"
+    );
+    f.vectors.release.notify_one();
+    assert_eq!(search.await.unwrap().unwrap()[0].stored.chunk.text, "alpha");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !service.status().await.unwrap().index_ready {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        service.search(f.search("beta", &[])).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn one_daemon_owns_data_dir_until_last_clone_is_dropped() {
+    let f = Fixture::new();
+    let service = f.service().await;
+    let copy = service.clone();
+    drop(service);
+    assert!(
+        VaultService::open(&f.vault, &f.data, f.vectors.clone())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("already owned")
+    );
+    drop(copy);
+    let restarted = f.service().await;
+    assert!(!restarted.status().await.unwrap().index_ready);
+}
+
+#[tokio::test]
+async fn new_local_storage_does_not_adopt_nonempty_cloud_and_same_count_wrong_ids_fail() {
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    assert!(
+        VaultService::open(&f.vault, &f.root.join("new-data"), f.vectors.clone())
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("empty Qdrant collection")
+    );
+    let mut wrong = f
+        .vectors
+        .points
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    f.vectors.points.lock().unwrap().clear();
+    wrong.chunk_id += 1000;
+    f.vectors
+        .points
+        .lock()
+        .unwrap()
+        .insert(wrong.chunk_id, wrong);
+    f.write("a.md", "beta");
+    assert!(service.index(f.index(&[])).await.is_err());
+    assert_eq!(
+        SqliteStore::open_existing(&f.data.join("metadata.sqlite"))
+            .unwrap()
+            .list()
+            .unwrap()[0]
+            .chunk
+            .text,
+        "alpha"
+    );
+}
+
+#[tokio::test]
+async fn missing_existing_collection_during_pending_is_not_recreated_by_retry() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = Fixture::new();
+    f.write("a.md", "alpha");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    f.write("a.md", "beta");
+    f.vectors.fail_apply.store(true, SeqCst);
+    assert!(service.index(f.index(&[])).await.is_err());
+    drop(service);
+    f.vectors.fail_apply.store(false, SeqCst);
+    f.vectors.collection_missing.store(true, SeqCst);
+    f.vectors.points.lock().unwrap().clear();
+    let service = f.service().await;
+    assert!(
+        service
+            .index(f.index(&[]))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("external deletion")
+    );
+    assert!(f.vectors.collection_missing.load(SeqCst));
+    assert_eq!(
+        service.status().await.unwrap().index_state,
+        vault_core::IndexState::NeedsRepair
+    );
 }

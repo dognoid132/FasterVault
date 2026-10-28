@@ -77,7 +77,7 @@ paths are relative to the working directory; `--files` paths are relative to
 the Vault. Import creates missing database parent directories. List/get open
 an existing database read-only and never rescan notes or create an empty database.
 An initialized database without imports lists `[]`; missing, damaged, foreign,
-or unsupported-version databases fail explicitly. The schema version is 1;
+or unsupported-version databases fail explicitly. The schema version is 2;
 there is no automatic migration or repair.
 
 Repeat `--files` to import several selected notes; duplicate paths are deduplicated.
@@ -181,8 +181,9 @@ A rebuild lock rejects competing rebuilds; searches hold shared READERS.lock
 while using the current generation. Publication waits for those readers, switches
 CURRENT, then deletes only the generation CURRENT selected before this rebuild.
 The index root is program-owned: do not put user files inside or manually replace
-internal directories. No registry, ownership receipt, historical scan or automatic
-crash recovery is maintained. Legacy bookkeeping files are ignored.
+internal directories. No historical registry or directory scan is maintained. W08 reserves one exact
+build path for the saved pending update; only that path can be reclaimed during
+retry. Unrelated crash leftovers need manual inspection.
 
 The root must be outside the Vault, including through symlinks. Without CURRENT,
 only a new/empty root or one containing coordination files is accepted. Other
@@ -190,7 +191,7 @@ nonempty directories need manual cleanup. Current-directory, Manifest version,
 analyzer, schema and document-count checks are shared by query and delta loading;
 queries compare the current SQLite fingerprint, while updates compare delta.before.
 Directory entries are synced before the replaced index is deleted. If deletion
-fails after publication, the new index stays available and the error asks for
+fails after publication, the new index stays available and a warning asks for
 manual cleanup; later rebuilds do not retry removing that historical leftover.
 
 For development databases that contain positions from before the CR fix,
@@ -277,7 +278,7 @@ The HTTP contract is:
 | Endpoint | Request | Response |
 | --- | --- | --- |
 | GET /health | none | `{ "status": "ok" }` |
-| GET /v1/status | none | existing ServiceStatus fields with dynamic index_ready |
+| GET /v1/status | none | ServiceStatus with index_ready and index_state |
 | POST /v1/index | vault_path, optional files | `{ "import": ImportSummary, "chunks": ChunkChangeSummary, "rebuild": RebuildSummary }` |
 | POST /v1/search | vault_path, query, optional mode/files/limit | SearchHit array |
 
@@ -290,15 +291,16 @@ For example, get the canonical path from status and send:
 ```
 
 Errors are JSON `{ "code": "...", "message": "..." }`: invalid inputs are 400,
-Vault mismatch or missing/stale index is 409, index busy is 503, internal failures
+Vault mismatch, missing/stale index, or pending repair is 409, index busy is 503, internal failures
 are 500. Codes are `invalid_request`, `vault_mismatch`, `index_missing`,
-`index_stale`, `index_busy`, and `internal`. Clients preserve server failure
+`index_stale`, `index_repair_required`, `index_busy`, and `internal`. Clients preserve server failure
 messages and phases; errors produce stderr/nonzero exit without success JSON.
 
 Within one daemon, an update holds admission through writable open, import and
 rebuild. Another index or a new search during the update immediately reports
-busy; health and status remain available, with index_ready false. Already-started
-readers retain the library's snapshot/reader protections. Search/status readiness
+busy; health and status remain available, with index_ready false. An admitted update waits for existing searches to finish. Each search holds
+shared service access across the Cloud request and SQLite source lookup; the
+update then owns exclusive access for its full pipeline. Search/status readiness
 checks the actual current index against SQLite instead of caching a permanent
 true value. A disk edit alone does not change the saved snapshot.
 
@@ -315,7 +317,8 @@ The Cloud configuration is separate from `config/example.toml`. It contains only
 `endpoint` (HTTPS gRPC URL, normally port 6334) and `api_key`. The real
 `config/qdrant.local.toml` is ignored by Git. The daemon requires
 `--qdrant-config`; missing/invalid configuration, connection errors, and incompatible
-collections fail before HTTP starts. Diagnostics do not print keys or raw SDK errors.
+collections fail before HTTP starts when no pending update exists. Pending
+startup validates local data only and leaves network work to the next index. Diagnostics do not print keys or raw SDK errors.
 
 Enable [Cloud Inference](https://qdrant.tech/documentation/embeddings/qdrant-cloud-inference/)
 on your cluster. The fixed collection is `fastervault`, with one unnamed
@@ -367,22 +370,19 @@ and only the replaced generation is deleted under the existing reader lock.
 No changes means no new generation. Retained documents use their stable IDs;
 a file-wide revision change no longer invalidates an unchanged document.
 
-The Tantivy format is now **version 2** because chunk IDs must be indexed for
-term deletion. Old version 1 indexes are rejected at startup; during development,
-use fresh local storage and an empty dedicated Cloud collection. SQLite schema
-remains version 1. The independent storage/full-rebuild examples remain available
-for inspection; they do not synchronize Cloud and should not modify a daemon's
-active data directory.
+The current Tantivy format is **version 3**: indexed chunk IDs support deletion,
+and stored content hashes let validation check each document against SQLite.
+SQLite schema is **version 2**, including the single pending update. Old formats
+are rejected without migration or data deletion. Start development with a new
+data directory and an empty dedicated Cloud collection. Independent examples
+remain available for development databases; service-managed databases reject
+example imports and full rebuilds, including while the daemon is offline.
 
-W07 has **no cross-store transaction, rollback, or recovery**. Any index phase
-failure returns an error. SQLite or Cloud may already have changed while CURRENT
-still identifies the older keyword index. Lost deltas or mismatched predecessors
-are rejected rather than published as an empty successful update. Retrying alone
-is not guaranteed to repair this state; coordinated publication and recovery are
-W08 work. Do not reset SQLite alone while reusing its Cloud collection.
-Readiness validates the local snapshot; it is not a continuous Cloud health
-probe or proof that a nonempty collection is complete. Already-started searches retain local snapshot
-protection, but cross-store consistency during concurrent updates is also W08 work.
+W07 originally had no recovery after a partial cross-store update. W08 now
+persists and replays unfinished work as described below. There is still no
+cross-store rollback or guarantee that the old snapshot stays searchable.
+Readiness is not a continuous Cloud health probe or a retrieval-quality score.
+Do not reset SQLite alone while reusing a populated Cloud collection.
 
 Validation:
 
@@ -406,3 +406,64 @@ temporary chunks: real embedding, Chinese/English search, scopes, incremental
 updates/deletes, and restart. One Chinese-to-English query ranked the expected
 note third; this is a retrieval-quality gap, not a passing Top-1 example. The
 owned test collection was removed after validation; no real notes were used.
+
+
+## W08: retry unfinished updates with the same index command
+
+SQLite saves the new snapshot and one pending record in the same transaction.
+The record contains the Vault, format, original file scope and statistics,
+before/after fingerprints, exact upload text/IDs, and deleted IDs. A later disk
+edit cannot change this saved work. No network request holds a SQLite write
+transaction open.
+
+`vault index` admits one updater, waits for existing searches, and owns exclusive
+access through these steps:
+
+1. Replay any saved update first, verify it, and clear its pending record.
+2. Read the current request's files and commit their snapshot plus pending work.
+3. Replay fixed-ID Qdrant deletes/upserts; require Completed for every batch.
+4. Retrieve expected point IDs/file_path payloads and confirm deleted IDs are absent.
+5. Apply the same delta to Tantivy, or validate that CURRENT already matches after.
+6. Verify the target documents, then clear pending in a short SQLite transaction.
+
+An unchanged request validates the existing state without saving an empty task,
+embedding unchanged chunks, or creating another generation. Changes to positions,
+file metadata or empty notes still update the fingerprint. Qdrant verification
+reads IDs and payloads for all expected chunks; it does not re-embed them. Retry
+can repeat Inference for an already uploaded batch and may incur extra usage.
+
+`vault status` preserves index_ready and adds index_state:
+
+| index_state | Meaning | New search |
+| --- | --- | --- |
+| unindexed | No usable local index yet | Explicit missing/stale error |
+| updating | An index request is admitted, including while waiting for readers | Busy (503) |
+| needs_repair | SQLite contains an unfinished update | index_repair_required (409) |
+| ready | No pending work and the local target validates | Allowed |
+
+A pending daemon restart does not contact Cloud or resume work automatically.
+Health/status remain available; run `vault index` to repair. Invalid credentials
+configuration, a foreign Vault, corrupt records or incompatible local formats
+still fail explicitly. A second daemon for the same data_dir is rejected by a
+process-held DAEMON.lock; the file is never removed to release ownership.
+
+If A changes to B, indexing fails, and the note then changes to C, the next index
+first uploads the saved B, then processes C if the current file scope includes it.
+A different --files scope never replaces the earlier pending scope. Recovery is
+logged separately on the server; IndexResponse remains unchanged and reports only
+the current request's statistics. If current-file validation fails after recovery,
+the request fails even though the earlier update may now be complete.
+
+This covers ordinary update errors and process interruption, not external database
+or collection deletion, arbitrary data corruption, or power-loss durability.
+Missing existing collections and missing retained points fail instead of silently
+backfilling the entire Vault. Do not delete local or Cloud data to retry an update.
+Old W07 failures with a lost delta cannot be reconstructed. Use fresh storage for
+those cases; the daemon never clears data for you. A failure removing the previous
+Tantivy directory after successful publication logs a warning and leaves the valid
+new index available. Unknown leftover directories are not scanned or deleted.
+
+Tests use replaceable or disk-backed vector stores, including six subprocess
+interruption boundaries and real CLI/HTTP recovery. No test loads local Cloud
+credentials. The W07 live Cloud record above is historical; W08 recovery has not
+been revalidated against a real Cloud account in this change.

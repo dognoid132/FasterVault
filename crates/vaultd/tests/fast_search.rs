@@ -336,3 +336,51 @@ fn corrupt_database_prevents_listening() {
     assert!(log.contains("vaultd failed"));
     assert!(!log.contains("vaultd listening"));
 }
+
+#[test]
+fn real_cli_reports_pending_after_restart_and_repairs_without_mixing_statistics() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let f = Fixture::new();
+    fs::write(f.vault.join("a.md"), "alpha").unwrap();
+    let mut daemon = Daemon::start(&f, "healthy");
+    let address = daemon.address();
+    json(f.cli(&address, &["index", "--json"], &[]));
+    fs::write(f.vault.join("a.md"), "bravo").unwrap();
+    f.vectors.fail_apply.store(true, SeqCst);
+    failed(
+        f.cli(&address, &["index", "--json"], &[]),
+        "run index again",
+    );
+    let status = json(f.cli(&address, &["status", "--json"], &[]));
+    assert_eq!(status["index_state"], "needs_repair");
+    assert_eq!(status["index_ready"], false);
+    failed(
+        f.cli(&address, &["search", "alpha", "--json"], &[]),
+        "run index again to repair",
+    );
+    daemon.stop();
+    f.vectors.fail_connect.store(true, SeqCst);
+    let mut daemon = Daemon::start(&f, "pending-offline");
+    let address = daemon.address();
+    let status = f.cli(&address, &["status"], &[]);
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("index_state: needs_repair"));
+    fs::write(f.vault.join("a.md"), "charlie").unwrap();
+    f.vectors.fail_connect.store(false, SeqCst);
+    f.vectors.fail_apply.store(false, SeqCst);
+    let response = json(f.cli(&address, &["index", "--json"], &[]));
+    assert_eq!(response["import"]["updated"], 1);
+    assert!(response.get("recovered").is_none());
+    assert_eq!(
+        json(f.cli(&address, &["status", "--json"], &[]))["index_state"],
+        "ready"
+    );
+    assert_eq!(
+        json(f.cli(&address, &["search", "charlie", "--json"], &[]))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    daemon.stop();
+}

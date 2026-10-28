@@ -78,9 +78,10 @@ impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let status = match self.0.code {
             ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
-            ErrorCode::VaultMismatch | ErrorCode::IndexStale | ErrorCode::IndexMissing => {
-                StatusCode::CONFLICT
-            }
+            ErrorCode::VaultMismatch
+            | ErrorCode::IndexStale
+            | ErrorCode::IndexMissing
+            | ErrorCode::IndexRepairRequired => StatusCode::CONFLICT,
             ErrorCode::IndexBusy => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -171,7 +172,8 @@ mod tests {
                 "service": "vaultd",
                 "version": "0.1.0",
                 "vault_path": std::fs::canonicalize(fixture.0.join("vault")).unwrap().display().to_string(),
-                "index_ready": false
+                "index_ready": false,
+                "index_state": "unindexed"
             })
         );
     }
@@ -251,6 +253,9 @@ mod tests {
         vaultd::storage::SqliteStore::open(&f.0.join("data/metadata.sqlite"))
             .unwrap()
             .import(std::path::Path::new(&vault), &[])
+            .unwrap_err();
+        let db = rusqlite::Connection::open(f.0.join("data/metadata.sqlite")).unwrap();
+        db.execute("UPDATE files SET revision = revision + 1", [])
             .unwrap();
         let (status, error) = call(
             &app,
@@ -263,6 +268,54 @@ mod tests {
         assert_eq!(error["code"], "index_stale");
         let (_, status) = call(&app, "GET", "/v1/status", Value::Null).await;
         assert_eq!(status["index_ready"], false);
+    }
+
+    #[tokio::test]
+    async fn pending_search_has_a_distinct_error_and_health_status_stay_available() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("vault/a.md"), "alpha").unwrap();
+        let vectors = Arc::new(FakeVectors::default());
+        let service = crate::service::VaultService::open(
+            &f.0.join("vault"),
+            &f.0.join("data"),
+            vectors.clone(),
+        )
+        .await
+        .unwrap();
+        let vault = service.status().await.unwrap().vault_path;
+        let app = build_router(service);
+        vectors
+            .fail_apply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/index",
+                serde_json::json!({"vault_path":vault})
+            )
+            .await
+            .0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        for mode in ["keyword", "semantic"] {
+            let (status, error) = call(
+                &app,
+                "POST",
+                "/v1/search",
+                serde_json::json!({"vault_path":vault,"query":"alpha","mode":mode}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(error["code"], "index_repair_required");
+        }
+        let (_, status) = call(&app, "GET", "/v1/status", Value::Null).await;
+        assert_eq!(status["index_state"], "needs_repair");
+        assert_eq!(status["index_ready"], false);
+        assert_eq!(
+            call(&app, "GET", "/health", Value::Null).await.0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

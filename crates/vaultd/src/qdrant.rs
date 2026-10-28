@@ -3,9 +3,9 @@ use qdrant_client::{
     Payload, Qdrant,
     qdrant::{
         CollectionInfo, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-        DeletePointsBuilder, Distance, Document, FieldType, Filter, PayloadSchemaType, PointId,
-        PointStruct, Query, QueryPointsBuilder, UpdateResult, UpdateStatus, UpsertPointsBuilder,
-        VectorParamsBuilder, vectors_config,
+        DeletePointsBuilder, Distance, Document, FieldType, Filter, GetPointsBuilder,
+        PayloadSchemaType, PointId, PointStruct, Query, QueryPointsBuilder, UpdateResult,
+        UpdateStatus, UpsertPointsBuilder, VectorParamsBuilder, vectors_config,
     },
 };
 use serde::Deserialize;
@@ -82,8 +82,9 @@ fn failure(message: &str) -> QdrantError {
 #[async_trait]
 pub trait VectorStore: Send + Sync {
     /// Returns true for a new or empty collection, not proof of a complete upload.
-    async fn ensure_ready(&self, vault: &Path) -> Result<bool, QdrantError>;
+    async fn ensure_ready(&self, vault: &Path, allow_create: bool) -> Result<bool, QdrantError>;
     async fn apply(&self, upsert: &[StoredChunk], deleted: &[i64]) -> Result<(), QdrantError>;
+    async fn verify(&self, current: &[StoredChunk], deleted: &[i64]) -> Result<(), QdrantError>;
     async fn search(
         &self,
         query: &str,
@@ -112,7 +113,7 @@ impl QdrantStore {
 
 #[async_trait]
 impl VectorStore for QdrantStore {
-    async fn ensure_ready(&self, vault: &Path) -> Result<bool, QdrantError> {
+    async fn ensure_ready(&self, vault: &Path, allow_create: bool) -> Result<bool, QdrantError> {
         let owner = format!("{:x}", Sha256::digest(vault.as_os_str().as_encoded_bytes()));
         let exists = self
             .client
@@ -122,6 +123,11 @@ impl VectorStore for QdrantStore {
                 failure("cannot contact Qdrant; check endpoint, credentials and connectivity")
             })?;
         if !exists {
+            if !allow_create {
+                return Err(failure(
+                    "Qdrant collection is missing; external deletion cannot be repaired by replaying a delta; initialize fresh storage",
+                ));
+            }
             let metadata: HashMap<String, serde_json::Value> = [
                 ("fastervault_vault".into(), owner.clone().into()),
                 ("fastervault_model".into(), EMBEDDING_MODEL.into()),
@@ -199,6 +205,70 @@ impl VectorStore for QdrantStore {
         Ok(())
     }
 
+    async fn verify(&self, current: &[StoredChunk], deleted: &[i64]) -> Result<(), QdrantError> {
+        // Read payloads, not vectors or source text. Check identities even when counts agree.
+        for batch in current.chunks(BATCH_SIZE) {
+            let ids = batch
+                .iter()
+                .map(|c| point_id(c.chunk_id).map(PointId::from))
+                .collect::<Result<Vec<_>, _>>()?;
+            let response = self
+                .client
+                .get_points(
+                    GetPointsBuilder::new(COLLECTION, ids)
+                        .with_payload(true)
+                        .with_vectors(false),
+                )
+                .await
+                .map_err(|_| failure("cannot verify Qdrant target points"))?;
+            let mut expected: HashMap<_, _> = batch
+                .iter()
+                .map(|c| (c.chunk_id, &c.chunk.file_path))
+                .collect();
+            for point in response.result {
+                let id = numeric_id(point.id)?;
+                let path = expected
+                    .remove(&id)
+                    .ok_or_else(|| failure("Qdrant returned an unexpected or duplicate point"))?;
+                if point
+                    .payload
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .map(String::as_str)
+                    != path.to_str()
+                {
+                    return Err(failure("Qdrant point has incorrect file_path metadata"));
+                }
+            }
+            if !expected.is_empty() {
+                return Err(failure(
+                    "Qdrant is missing expected chunks; external data loss requires fresh storage",
+                ));
+            }
+        }
+        for batch in deleted.chunks(BATCH_SIZE) {
+            let ids = batch
+                .iter()
+                .map(|id| point_id(*id).map(PointId::from))
+                .collect::<Result<Vec<_>, _>>()?;
+            let response = self
+                .client
+                .get_points(
+                    GetPointsBuilder::new(COLLECTION, ids)
+                        .with_payload(false)
+                        .with_vectors(false),
+                )
+                .await
+                .map_err(|_| failure("cannot verify deleted Qdrant points"))?;
+            if !response.result.is_empty() {
+                return Err(failure(
+                    "Qdrant still contains deleted chunks; index update is incomplete",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn search(
         &self,
         query: &str,
@@ -213,17 +283,7 @@ impl VectorStore for QdrantStore {
             .result
             .into_iter()
             .map(|point| {
-                let id = point
-                    .id
-                    .and_then(|id| id.point_id_options)
-                    .and_then(|id| match id {
-                        qdrant_client::qdrant::point_id::PointIdOptions::Num(id) => {
-                            i64::try_from(id).ok()
-                        }
-                        _ => None,
-                    })
-                    .filter(|id| *id > 0)
-                    .ok_or_else(|| failure("Qdrant returned an invalid chunk ID"))?;
+                let id = numeric_id(point.id)?;
                 if !point.score.is_finite() {
                     return Err(failure("Qdrant returned an invalid score"));
                 }
@@ -231,6 +291,16 @@ impl VectorStore for QdrantStore {
             })
             .collect()
     }
+}
+
+fn numeric_id(id: Option<PointId>) -> Result<i64, QdrantError> {
+    id.and_then(|id| id.point_id_options)
+        .and_then(|id| match id {
+            qdrant_client::qdrant::point_id::PointIdOptions::Num(id) => i64::try_from(id).ok(),
+            _ => None,
+        })
+        .filter(|id| *id > 0)
+        .ok_or_else(|| failure("Qdrant returned an invalid chunk ID"))
 }
 
 fn validate_collection(info: &CollectionInfo, owner: &str) -> Result<(), QdrantError> {

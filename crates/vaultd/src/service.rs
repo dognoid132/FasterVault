@@ -2,17 +2,19 @@ use crate::{
     files::resolve_path,
     qdrant::{QdrantError, VectorStore},
     search::{SearchError, SearchIndex},
-    storage::{SqliteStore, StoreError},
+    storage::{PendingUpdate, SqliteStore, StoreError},
 };
+use fs2::FileExt;
 use std::{
     error::Error,
     fmt, fs, io,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use vault_core::{
-    ErrorCode, IndexRequest, IndexResponse, SearchHit, SearchMode, SearchRequest, ServiceStatus,
+    ErrorCode, IndexRequest, IndexResponse, IndexState, SearchHit, SearchMode, SearchRequest,
+    ServiceStatus,
 };
 
 type Result<T> = std::result::Result<T, ServiceError>;
@@ -24,6 +26,8 @@ pub struct VaultService {
     database: PathBuf,
     index: PathBuf,
     update: Arc<Mutex<()>>,
+    access: Arc<RwLock<()>>,
+    _owner: Arc<fs::File>,
     vectors: Arc<dyn VectorStore>,
 }
 
@@ -32,6 +36,7 @@ pub enum ServiceError {
     InvalidRequest(String),
     VaultMismatch,
     Busy,
+    NeedsRepair,
     Io(io::Error),
     Storage(StoreError),
     Import(StoreError),
@@ -47,6 +52,7 @@ impl ServiceError {
             Self::InvalidRequest(_) => ErrorCode::InvalidRequest,
             Self::VaultMismatch => ErrorCode::VaultMismatch,
             Self::Busy | Self::Import(StoreError::ImportBusy(_)) => ErrorCode::IndexBusy,
+            Self::NeedsRepair => ErrorCode::IndexRepairRequired,
             Self::Search(SearchError::Missing | SearchError::Storage(StoreError::NotImported)) => {
                 ErrorCode::IndexMissing
             }
@@ -79,6 +85,10 @@ impl fmt::Display for ServiceError {
                 "Vault mismatch: request does not match the configured Vault"
             ),
             Self::Busy => write!(f, "index update is busy; retry after it finishes"),
+            Self::NeedsRepair => write!(
+                f,
+                "index update is unfinished; run index again to repair it before searching"
+            ),
             Self::Io(error) => write!(f, "service I/O: {error}"),
             Self::Storage(error) => write!(f, "cannot open snapshot storage: {error}"),
             Self::Import(error) => write!(f, "index import failed: {error}"),
@@ -89,7 +99,7 @@ impl fmt::Display for ServiceError {
             Self::Search(error) => write!(f, "{error}"),
             Self::Vector(error) => write!(
                 f,
-                "vector index: {error}; cross-store update may be incomplete"
+                "vector index: {error}; if an update was saved, run index again to repair it"
             ),
             Self::Task(error) => write!(f, "blocking operation failed: {error}"),
         }
@@ -138,24 +148,51 @@ impl VaultService {
                 )));
             }
         }
+        fs::create_dir_all(&data_dir).map_err(ServiceError::Io)?;
+        let owner = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(data_dir.join("DAEMON.lock"))
+            .map_err(ServiceError::Io)?;
+        FileExt::try_lock_exclusive(&owner).map_err(|error| {
+            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                ServiceError::InvalidRequest("data_dir is already owned by another daemon".into())
+            } else {
+                ServiceError::Io(error)
+            }
+        })?;
         let service = Self {
             vault,
             database,
             index,
             update: Arc::new(Mutex::new(())),
+            access: Arc::new(RwLock::new(())),
+            _owner: Arc::new(owner),
             vectors,
         };
         let mut store = service.open_store(true)?;
+        let pending = store.pending().map_err(ServiceError::Storage)?;
         // Missing and stale are usable startup states. Corrupt or incompatible indexes are not.
         SearchIndex::new(&service.index)
-            .is_ready(&mut store)
+            .validate_startup(&mut store, pending.as_ref())
             .map_err(ServiceError::Search)?;
-        let empty = service
-            .vectors
-            .ensure_ready(&service.vault)
-            .await
-            .map_err(ServiceError::Vector)?;
-        Self::reject_vector_backfill(&store, empty)?;
+        // Pending startup is local only. The user explicitly resumes network work with index.
+        if pending.is_none() {
+            let initial = Self::first_import(&mut store)?;
+            let empty = service
+                .vectors
+                .ensure_ready(&service.vault, initial)
+                .await
+                .map_err(ServiceError::Vector)?;
+            Self::check_vector_state(&store, initial, empty)?;
+            service
+                .vectors
+                .verify(&store.list().map_err(ServiceError::Storage)?, &[])
+                .await
+                .map_err(ServiceError::Vector)?;
+        }
         Ok(service)
     }
 
@@ -179,28 +216,42 @@ impl VaultService {
         tokio::task::spawn_blocking(move || {
             // Keep admission held even if the HTTP future is dropped while this work runs.
             let _guard = guard;
+            let _access = runtime.block_on(service.access.clone().write_owned());
             before_import();
             let mut store = service.open_store(true)?;
-            let empty = runtime
-                .block_on(service.vectors.ensure_ready(&service.vault))
-                .map_err(ServiceError::Vector)?;
-            Self::reject_vector_backfill(&store, empty)?;
-            let outcome = store
-                .import_delta(&service.vault, &request.files)
-                .map_err(ServiceError::Import)?;
-            if outcome.changes.before.is_some()
-                && !service.index.join("CURRENT").exists()
-            {
-                return Err(ServiceError::Rebuild(SearchError::Invalid(
-                    "SQLite has an existing snapshot but no published keyword index; the previous delta may be lost; rebuild into fresh storage".into()
-                )));
+            if let Some(pending) = store.pending().map_err(ServiceError::Storage)? {
+                tracing::info!(files = ?pending.files,
+                    "Repairing unfinished index update before processing the current request"
+                );
+                service.replay(&runtime, &mut store, &pending)?;
+                tracing::info!("Unfinished index update repaired");
             }
-            runtime
-                .block_on(service.vectors.apply(&outcome.changes.upsert, &outcome.changes.deleted))
+            let initial = Self::first_import(&mut store)?;
+            let empty = runtime
+                .block_on(service.vectors.ensure_ready(&service.vault, initial))
                 .map_err(ServiceError::Vector)?;
-            let rebuild = SearchIndex::new(&service.index)
-                .apply_changes(&mut store, &outcome.changes)
-                .map_err(ServiceError::Rebuild)?;
+            Self::check_vector_state(&store, initial, empty)?;
+            runtime
+                .block_on(
+                    service
+                        .vectors
+                        .verify(&store.list().map_err(ServiceError::Storage)?, &[]),
+                )
+                .map_err(ServiceError::Vector)?;
+            let index = SearchIndex::new(&service.index);
+            if !initial && !index.is_ready(&mut store).map_err(ServiceError::Search)? {
+                return Err(ServiceError::Rebuild(SearchError::Stale));
+            }
+            let outcome = store
+                .import_pending(&service.vault, &request.files)
+                .map_err(ServiceError::Import)?;
+            let rebuild = if let Some(pending) = store.pending().map_err(ServiceError::Storage)? {
+                service.replay(&runtime, &mut store, &pending)?
+            } else {
+                index
+                    .validate_target(&mut store)
+                    .map_err(ServiceError::Rebuild)?
+            };
             Ok(IndexResponse {
                 import: outcome.files,
                 chunks: outcome.chunks,
@@ -209,6 +260,35 @@ impl VaultService {
         })
         .await
         .map_err(ServiceError::Task)?
+    }
+
+    fn replay(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        store: &mut SqliteStore,
+        pending: &PendingUpdate,
+    ) -> Result<vault_core::RebuildSummary> {
+        let changes = &pending.outcome.changes;
+        runtime
+            .block_on(
+                self.vectors
+                    .ensure_ready(&self.vault, changes.before.is_none()),
+            )
+            .map_err(ServiceError::Vector)?;
+        let current = store.list().map_err(ServiceError::Storage)?;
+        runtime
+            .block_on(self.vectors.apply(&changes.upsert, &changes.deleted))
+            .map_err(ServiceError::Vector)?;
+        runtime
+            .block_on(self.vectors.verify(&current, &changes.deleted))
+            .map_err(ServiceError::Vector)?;
+        let rebuild = SearchIndex::new(&self.index)
+            .apply_pending(store, pending)
+            .map_err(ServiceError::Rebuild)?;
+        store
+            .clear_pending(pending)
+            .map_err(ServiceError::Storage)?;
+        Ok(rebuild)
     }
 
     pub async fn search(&self, request: SearchRequest) -> Result<Vec<SearchHit>> {
@@ -221,13 +301,23 @@ impl VaultService {
         if self.updating() {
             return Err(ServiceError::Busy);
         }
+        let access = self
+            .access
+            .clone()
+            .try_read_owned()
+            .map_err(|_| ServiceError::Busy)?;
+        if self.updating() {
+            return Err(ServiceError::Busy);
+        }
         let service = self.clone();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            if service.updating() {
-                return Err(ServiceError::Busy);
-            }
+            // This guard survives cancellation and spans Cloud lookup plus SQLite hydration.
+            let _access = access;
             let mut store = service.open_store(false)?;
+            if store.has_pending().map_err(ServiceError::Storage)? {
+                return Err(ServiceError::NeedsRepair);
+            }
             let index = SearchIndex::new(&service.index);
             match request.mode {
                 SearchMode::Keyword => {
@@ -250,24 +340,49 @@ impl VaultService {
     pub async fn status(&self) -> Result<ServiceStatus> {
         // Health and status stay responsive during an update instead of waiting for its writer.
         if self.updating() {
-            return Ok(self.status_with(false));
+            return Ok(self.status_with(IndexState::Updating));
         }
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
+            let Ok(_access) = service.access.try_read() else {
+                return Ok(service.status_with(IndexState::Updating));
+            };
             if service.updating() {
-                return Ok(service.status_with(false));
+                return Ok(service.status_with(IndexState::Updating));
             }
             let mut store = service.open_store(false)?;
+            if store.has_pending().map_err(ServiceError::Storage)? {
+                store.pending().map_err(ServiceError::Storage)?;
+                return Ok(service.status_with(IndexState::NeedsRepair));
+            }
             let ready = SearchIndex::new(&service.index)
                 .is_ready(&mut store)
                 .map_err(ServiceError::Search)?;
-            Ok(service.status_with(ready && !service.updating()))
+            let state = if service.updating() {
+                IndexState::Updating
+            } else if ready {
+                IndexState::Ready
+            } else {
+                IndexState::Unindexed
+            };
+            Ok(service.status_with(state))
         })
         .await
         .map_err(ServiceError::Task)?
     }
 
-    fn reject_vector_backfill(store: &SqliteStore, empty: bool) -> Result<()> {
+    fn first_import(store: &mut SqliteStore) -> Result<bool> {
+        match store.read_snapshot() {
+            Ok(_) => Ok(false),
+            Err(StoreError::NotImported) => Ok(true),
+            Err(error) => Err(ServiceError::Storage(error)),
+        }
+    }
+
+    fn check_vector_state(store: &SqliteStore, initial: bool, empty: bool) -> Result<()> {
+        if initial && !empty {
+            return Err(ServiceError::Vector(QdrantError("new local storage requires an empty Qdrant collection; existing Cloud data is not automatically adopted or deleted".into())));
+        }
         if empty && !store.list().map_err(ServiceError::Storage)?.is_empty() {
             return Err(ServiceError::Vector(QdrantError(
                 "automatic upload of existing SQLite chunks to a new or empty vector collection is not supported; initialize fresh local storage with an empty collection".into(),
@@ -278,7 +393,7 @@ impl VaultService {
 
     fn open_store(&self, writable: bool) -> Result<SqliteStore> {
         let store = if writable {
-            SqliteStore::open(&self.database)
+            SqliteStore::open_service(&self.database, &self.vault)
         } else {
             SqliteStore::open_existing(&self.database)
         }
@@ -312,12 +427,13 @@ impl VaultService {
         self.update.try_lock().is_err()
     }
 
-    fn status_with(&self, index_ready: bool) -> ServiceStatus {
+    fn status_with(&self, index_state: IndexState) -> ServiceStatus {
         ServiceStatus {
             service: "vaultd".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             vault_path: self.vault.display().to_string(),
-            index_ready,
+            index_ready: index_state == IndexState::Ready,
+            index_state,
         }
     }
 }

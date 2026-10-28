@@ -37,7 +37,8 @@ impl Fixture {
             "version": "0.1.0",
             "vault_path": fs::canonicalize(self.0.join("vault"))
                 .unwrap().display().to_string(),
-            "index_ready": false
+            "index_ready": false,
+            "index_state": "unindexed"
         })
         .to_string()
     }
