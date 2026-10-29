@@ -33,8 +33,9 @@ pub struct SearchArgs {
     #[arg(long, default_value = "127.0.0.1:7878", value_name = "IP:PORT")]
     pub server: SocketAddr,
 
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=50))]
-    pub limit: u8,
+    /// Final result count (1–50); omitted uses the daemon's configured default.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=50))]
+    pub limit: Option<u8>,
 
     #[arg(long)]
     pub json: bool,
@@ -68,12 +69,14 @@ pub struct WatchArgs {}
 pub enum RetrievalMode {
     Keyword,
     Semantic,
+    Hybrid,
 }
 impl From<RetrievalMode> for vault_core::SearchMode {
     fn from(mode: RetrievalMode) -> Self {
         match mode {
             RetrievalMode::Keyword => Self::Keyword,
             RetrievalMode::Semantic => Self::Semantic,
+            RetrievalMode::Hybrid => Self::Hybrid,
         }
     }
 }

@@ -151,7 +151,7 @@ fn initializes_reopens_and_reads_empty_database() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -845,4 +845,40 @@ fn delta_failure_rolls_back_retained_metadata_and_new_ids() {
     assert!(store.import_delta(&f.vault, &[]).is_err());
     assert_eq!(store.list().unwrap(), before);
     assert_eq!(f.file("a.md").2, 1);
+}
+
+#[test]
+fn parent_heading_changes_invalidate_descendants_but_position_changes_keep_identity() {
+    let f = Fixture::new();
+    f.write("a.md", "# Parent\n## Leaf\nunchanged body\n");
+    let mut store = f.store();
+    store.import(&f.vault, &[]).unwrap();
+    let first = store.list().unwrap();
+    f.write("a.md", "\n\n# Parent\n\n## Leaf\nunchanged body\n");
+    let delta = store.import_delta(&f.vault, &[]).unwrap();
+    assert!(delta.changes.upsert.is_empty());
+    assert_eq!(store.list().unwrap()[0].chunk_id, first[0].chunk_id);
+    f.write("a.md", "# Renamed\n## Leaf\nunchanged body\n");
+    let delta = store.import_delta(&f.vault, &[]).unwrap();
+    assert_eq!(delta.changes.deleted, [first[0].chunk_id]);
+    assert_eq!(delta.changes.upsert.len(), 1);
+    assert_eq!(
+        delta.changes.upsert[0].chunk.heading_path,
+        ["Renamed", "Leaf"]
+    );
+}
+
+#[test]
+fn changed_index_profile_is_rejected_before_unchanged_hash_can_skip_rebuild() {
+    use vaultd::ChunkingConfig;
+    let f = Fixture::new();
+    f.write("a.md", "unchanged body");
+    f.store().import(&f.vault, &[]).unwrap();
+    let changed = ChunkingConfig {
+        max_tokens: 256,
+        ..Default::default()
+    };
+    assert!(SqliteStore::open_with_config(&f.db, changed.clone()).is_err());
+    assert!(SqliteStore::open_existing_with_config(&f.db, changed).is_err());
+    assert_eq!(f.store().list().unwrap()[0].chunk.text, "unchanged body");
 }

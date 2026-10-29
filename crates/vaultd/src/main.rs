@@ -66,8 +66,19 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     info!(vault_path = %config.vault_path.display(), "vault configured");
 
     let qdrant_config = QdrantConfig::load(&cli.qdrant_config)?;
-    let vectors = Arc::new(QdrantStore::new(&qdrant_config)?);
-    let service = VaultService::open(&config.vault_path, &config.data_dir, vectors).await?;
+    let vectors = Arc::new(QdrantStore::with_options(
+        &qdrant_config,
+        &config.collection,
+        config.chunking.clone(),
+    )?);
+    let service = VaultService::open_with_options(
+        &config.vault_path,
+        &config.data_dir,
+        vectors,
+        config.chunking,
+        config.ranking,
+    )
+    .await?;
     let app = build_router(service);
 
     // Bind the listener only after the configuration has been validated.

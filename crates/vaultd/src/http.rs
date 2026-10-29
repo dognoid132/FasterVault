@@ -201,6 +201,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_chunking_and_limits_apply_and_ranking_changes_reuse_the_index() {
+        use crate::{ChunkingConfig, retrieval::RankingConfig, service::VaultService};
+        let f = Fixture::new();
+        let vault = std::fs::canonicalize(f.0.join("vault")).unwrap();
+        let data = f.0.join("data");
+        std::fs::write(
+            vault.join("note.md"),
+            "alpha beta gamma delta\n\n".repeat(60),
+        )
+        .unwrap();
+        assert_eq!(crate::inspect_vault(&vault, &[]).unwrap().len(), 1);
+        let chunking: ChunkingConfig = toml::from_str(
+            "target_tokens = 32\nmax_tokens = 48\noverlap_tokens = 0\ntitle_tokens = 16",
+        )
+        .unwrap();
+        let ranking: RankingConfig =
+            toml::from_str("default_limit = 2\ncandidate_count = 4").unwrap();
+        let vectors = Arc::new(FakeVectors::default());
+        let service = VaultService::open_with_options(
+            &vault,
+            &data,
+            vectors.clone(),
+            chunking.clone(),
+            ranking,
+        )
+        .await
+        .unwrap();
+        let indexed = service
+            .index(vault_core::IndexRequest {
+                vault_path: vault.clone(),
+                files: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(indexed.rebuild.indexed_chunks > 6);
+        let app = build_router(service);
+        for mode in ["keyword", "semantic", "hybrid"] {
+            for (limit, expected) in [(None, 2), (Some(1), 1), (Some(6), 6)] {
+                let mut body = serde_json::json!({"vault_path":vault,"query":"alpha","mode":mode});
+                if let Some(limit) = limit {
+                    body["limit"] = limit.into();
+                }
+                vectors.search_calls.lock().unwrap().clear();
+                let (status, hits) = call(&app, "POST", "/v1/search", body).await;
+                assert_eq!(status, StatusCode::OK, "{hits}");
+                assert_eq!(hits.as_array().unwrap().len(), expected);
+                let calls = vectors.search_calls.lock().unwrap();
+                assert_eq!(calls.len(), if mode == "keyword" { 0 } else { 2 });
+                assert!(calls.iter().all(|(_, n, _)| *n == expected.max(4)));
+            }
+        }
+        drop(app);
+        let current = data.join("tantivy/CURRENT");
+        let generation = std::fs::read_to_string(&current).unwrap();
+        let uploads = vectors.calls.lock().unwrap().len();
+        let service = VaultService::open_with_options(
+            &vault,
+            &data,
+            vectors.clone(),
+            chunking,
+            toml::from_str(
+                "default_limit = 3\ncandidate_count = 6\ntitle_weight = 0.0\nrrf_k = 30",
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(service.status().await.unwrap().index_ready);
+        let app = build_router(service);
+        let (_, hits) = call(
+            &app,
+            "POST",
+            "/v1/search",
+            serde_json::json!({"vault_path":vault,"query":"alpha","mode":"hybrid"}),
+        )
+        .await;
+        assert_eq!(hits.as_array().unwrap().len(), 3);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), generation);
+        assert_eq!(vectors.calls.lock().unwrap().len(), uploads);
+        drop(app);
+        let error = VaultService::open(&vault, &data, vectors)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("index profile mismatch"));
+        assert_eq!(std::fs::read_to_string(current).unwrap(), generation);
+    }
+
+    #[tokio::test]
     async fn index_search_and_dynamic_status_share_typed_http_contracts() {
         let f = Fixture::new();
         std::fs::write(f.0.join("vault/a.md"), "# Rust\n\n任务取消 alpha\n").unwrap();
@@ -346,6 +435,12 @@ mod tests {
             (
                 "/v1/search",
                 serde_json::json!({"vault_path":vault,"query":"x","limit":51}),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+            (
+                "/v1/search",
+                serde_json::json!({"vault_path":vault,"query":"x","limit":0}),
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
             ),

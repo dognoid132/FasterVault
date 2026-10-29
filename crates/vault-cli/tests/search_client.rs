@@ -151,7 +151,7 @@ fn search_preserves_two_second_timeout() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("did not respond within 2 seconds"));
     let request = worker.join().unwrap();
     assert_eq!(request["query"], "alpha");
-    assert_eq!(request["limit"], 5);
+    assert!(request.get("limit").is_none());
 }
 
 #[test]
@@ -177,31 +177,37 @@ fn server_errors_keep_the_failure_phase_and_never_print_success_json() {
 }
 
 #[test]
-fn semantic_search_sends_mode_and_allows_cloud_latency() {
-    let f = Fixture::new();
-    let (address, worker) = server(
-        "/v1/search",
-        "200 OK",
-        json!([]),
-        Duration::from_millis(2200),
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_vault"))
-        .args([
-            "search",
-            "意思相近",
-            "--mode",
-            "semantic",
-            "--json",
-            "--server",
-            &address,
-        ])
-        .current_dir(&f.0)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(worker.join().unwrap()["mode"], "semantic");
+fn vector_search_modes_send_mode_and_allow_cloud_latency() {
+    for mode in ["semantic", "hybrid"] {
+        let f = Fixture::new();
+        let (address, worker) = server(
+            "/v1/search",
+            "200 OK",
+            json!([]),
+            Duration::from_millis(2200),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_vault"))
+            .args([
+                "search",
+                "意思相近",
+                "--mode",
+                mode,
+                "--limit",
+                "2",
+                "--json",
+                "--server",
+                &address,
+            ])
+            .current_dir(&f.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let request = worker.join().unwrap();
+        assert_eq!(request["mode"], mode);
+        assert_eq!(request["limit"], 2);
+    }
 }

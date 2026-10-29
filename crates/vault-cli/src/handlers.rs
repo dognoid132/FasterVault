@@ -45,7 +45,7 @@ pub(crate) async fn handle_search(common: &CommonArgs, args: SearchArgs) -> Resu
         files: common.files.clone(),
         query: args.search,
         mode: args.mode.into(),
-        limit: args.limit.into(),
+        limit: args.limit.map(usize::from),
     };
     let hits = DaemonClient::new(args.server)
         .map_err(|e| e.to_string())?

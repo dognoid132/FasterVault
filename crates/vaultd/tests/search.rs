@@ -684,3 +684,29 @@ fn lost_delta_is_rejected_without_replacing_current() {
     assert_eq!(f.current(), current);
     assert!(!index.is_ready(&mut store).unwrap());
 }
+
+#[test]
+fn filename_ancestor_title_and_native_phrase_share_title_boost() {
+    let f = Fixture::new();
+    f.write("a.md", "# Mutex Guard\n## Child\nbody\n");
+    f.write("b.md", "# Other\nMutex Guard\n");
+    let (mut store, index) = f.ready();
+    for query in ["Mutex", "\"Mutex Guard\""] {
+        let hits = index.search(&mut store, query, 5, &[]).unwrap();
+        assert_eq!(hits[0].stored.chunk.file_path, PathBuf::from("a.md"));
+        assert_eq!(hits.len(), 2);
+    }
+    assert_eq!(
+        index
+            .search(&mut store, "title:Child", 5, &[])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !index
+            .search(&mut store, "title:a", 5, &[])
+            .unwrap()
+            .is_empty()
+    );
+}

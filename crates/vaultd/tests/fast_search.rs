@@ -185,6 +185,12 @@ fn real_cli_indexes_searches_restarts_and_updates_one_configured_vault() {
         ],
         &["--files", "a.md"],
     ));
+    let hybrid = json(f.cli(
+        &address,
+        &["search", "有关任务中止的笔记", "--mode", "hybrid", "--json"],
+        &["--files", "a.md"],
+    ));
+    assert_eq!(hybrid[0]["stored"], english[0]["stored"]);
     assert_eq!(semantic[0]["stored"], english[0]["stored"]);
     assert_eq!(chinese.as_array().unwrap().len(), 1);
     assert_eq!(english[0]["stored"]["chunk"]["start_line"], 3);

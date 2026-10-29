@@ -146,7 +146,7 @@ impl DaemonClient {
                 .post(format!("{}/v1/search", self.base_url))
                 .json(request),
             "search",
-            if request.mode == SearchMode::Semantic {
+            if request.mode != SearchMode::Keyword {
                 Duration::from_secs(35)
             } else {
                 REQUEST_TIMEOUT

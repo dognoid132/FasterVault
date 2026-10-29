@@ -1,6 +1,8 @@
 use crate::{
+    ChunkingConfig,
     files::resolve_path,
     qdrant::{QdrantError, VectorStore},
+    retrieval::{RankingConfig, VectorField},
     search::{SearchError, SearchIndex},
     storage::{PendingUpdate, SqliteStore, StoreError},
 };
@@ -11,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{RwLock, Semaphore};
 use vault_core::{
     ErrorCode, IndexRequest, IndexResponse, IndexState, SearchHit, SearchMode, SearchRequest,
     ServiceStatus,
@@ -25,10 +27,12 @@ pub struct VaultService {
     vault: PathBuf,
     database: PathBuf,
     index: PathBuf,
-    update: Arc<Mutex<()>>,
+    update: Arc<Semaphore>,
     access: Arc<RwLock<()>>,
     _owner: Arc<fs::File>,
     vectors: Arc<dyn VectorStore>,
+    chunking: ChunkingConfig,
+    ranking: RankingConfig,
 }
 
 #[derive(Debug)]
@@ -126,6 +130,26 @@ impl VaultService {
         data_dir: &Path,
         vectors: Arc<dyn VectorStore>,
     ) -> Result<Self> {
+        Self::open_with_options(
+            vault,
+            data_dir,
+            vectors,
+            ChunkingConfig::default(),
+            RankingConfig::default(),
+        )
+        .await
+    }
+
+    pub async fn open_with_options(
+        vault: &Path,
+        data_dir: &Path,
+        vectors: Arc<dyn VectorStore>,
+        chunking: ChunkingConfig,
+        ranking: RankingConfig,
+    ) -> Result<Self> {
+        chunking.validate().map_err(ServiceError::Io)?;
+        ranking.validate().map_err(ServiceError::InvalidRequest)?;
+        crate::markdown::tokenizer().map_err(ServiceError::Io)?;
         if data_dir.as_os_str().is_empty() {
             return Err(ServiceError::InvalidRequest(
                 "data_dir must be a nonempty directory path".into(),
@@ -167,10 +191,12 @@ impl VaultService {
             vault,
             database,
             index,
-            update: Arc::new(Mutex::new(())),
+            update: Arc::new(Semaphore::new(1)),
             access: Arc::new(RwLock::new(())),
             _owner: Arc::new(owner),
             vectors,
+            chunking,
+            ranking,
         };
         let mut store = service.open_store(true)?;
         let pending = store.pending().map_err(ServiceError::Storage)?;
@@ -183,7 +209,7 @@ impl VaultService {
             let initial = Self::first_import(&mut store)?;
             let empty = service
                 .vectors
-                .ensure_ready(&service.vault, initial)
+                .ensure_ready(&service.vault, initial, &service.chunking.fingerprint())
                 .await
                 .map_err(ServiceError::Vector)?;
             Self::check_vector_state(&store, initial, empty)?;
@@ -209,7 +235,7 @@ impl VaultService {
         let guard = self
             .update
             .clone()
-            .try_lock_owned()
+            .try_acquire_owned()
             .map_err(|_| ServiceError::Busy)?;
         let service = self.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -228,7 +254,11 @@ impl VaultService {
             }
             let initial = Self::first_import(&mut store)?;
             let empty = runtime
-                .block_on(service.vectors.ensure_ready(&service.vault, initial))
+                .block_on(service.vectors.ensure_ready(
+                    &service.vault,
+                    initial,
+                    &service.chunking.fingerprint(),
+                ))
                 .map_err(ServiceError::Vector)?;
             Self::check_vector_state(&store, initial, empty)?;
             runtime
@@ -270,10 +300,11 @@ impl VaultService {
     ) -> Result<vault_core::RebuildSummary> {
         let changes = &pending.outcome.changes;
         runtime
-            .block_on(
-                self.vectors
-                    .ensure_ready(&self.vault, changes.before.is_none()),
-            )
+            .block_on(self.vectors.ensure_ready(
+                &self.vault,
+                changes.before.is_none(),
+                &self.chunking.fingerprint(),
+            ))
             .map_err(ServiceError::Vector)?;
         let current = store.list().map_err(ServiceError::Storage)?;
         runtime
@@ -293,9 +324,17 @@ impl VaultService {
 
     pub async fn search(&self, request: SearchRequest) -> Result<Vec<SearchHit>> {
         self.validate_scope(&request.vault_path, &request.files)?;
-        if request.query.trim().is_empty() || !(1..=50).contains(&request.limit) {
+        let limit = request.limit.unwrap_or(self.ranking.default_limit);
+        if request.query.trim().is_empty() || !(1..=50).contains(&limit) {
             return Err(ServiceError::InvalidRequest(
                 "query must contain searchable terms and limit must be between 1 and 50".into(),
+            ));
+        }
+        if request.mode != SearchMode::Keyword
+            && crate::markdown::token_count(&request.query, true).map_err(ServiceError::Io)? > 512
+        {
+            return Err(ServiceError::InvalidRequest(
+                "query exceeds the E5 512-token input budget".into(),
             ));
         }
         if self.updating() {
@@ -319,19 +358,58 @@ impl VaultService {
                 return Err(ServiceError::NeedsRepair);
             }
             let index = SearchIndex::new(&service.index);
-            match request.mode {
-                SearchMode::Keyword => {
-                    index.search(&mut store, &request.query, request.limit, &request.files)
-                }
-                SearchMode::Semantic => {
-                    index.semantic_search(&mut store, &request.files, |files| {
-                        runtime
-                            .block_on(service.vectors.search(&request.query, request.limit, files))
-                            .map_err(|error| SearchError::Invalid(error.to_string()))
-                    })
-                }
+            let view = index
+                .query_session(&mut store, &request.files)
+                .map_err(ServiceError::Search)?;
+            let files = view.files();
+            if request.mode == SearchMode::Keyword {
+                let candidates = view
+                    .keyword(&request.query, limit, false, service.ranking.title_boost)
+                    .map_err(ServiceError::Search)?;
+                return view.hydrate(candidates).map_err(ServiceError::Search);
             }
-            .map_err(ServiceError::Search)
+            let n = service.ranking.candidate_limit(limit);
+            let vectors = service.vectors.clone();
+            let query = request.query.clone();
+            let cloud_files = files.clone();
+            let remote = runtime.spawn(async move {
+                tokio::try_join!(
+                    vectors.search(&query, VectorField::Title, n, &cloud_files),
+                    vectors.search(&query, VectorField::Body, n, &cloud_files)
+                )
+            });
+            // Cloud lookup overlaps local BM25 work, with one pinned snapshot for all channels.
+            let keyword = if request.mode == SearchMode::Hybrid {
+                match view.keyword(&request.query, n, true, service.ranking.title_boost) {
+                    Ok(candidates) => candidates,
+                    Err(error) => {
+                        remote.abort();
+                        return Err(ServiceError::Search(error));
+                    }
+                }
+            } else {
+                vec![]
+            };
+            let (title, body) = runtime
+                .block_on(remote)
+                .map_err(ServiceError::Task)?
+                .map_err(ServiceError::Vector)?;
+            for candidates in [&keyword, &title, &body] {
+                view.resolve_candidates(candidates)
+                    .map_err(ServiceError::Search)?;
+            }
+            let ranking = &service.ranking;
+            let candidates = ranking
+                .fuse(
+                    &[
+                        (ranking.keyword_weight, keyword),
+                        (ranking.title_weight, title),
+                        (ranking.body_weight, body),
+                    ],
+                    limit,
+                )
+                .map_err(ServiceError::InvalidRequest)?;
+            view.hydrate(candidates).map_err(ServiceError::Search)
         })
         .await
         .map_err(ServiceError::Task)?
@@ -393,9 +471,9 @@ impl VaultService {
 
     fn open_store(&self, writable: bool) -> Result<SqliteStore> {
         let store = if writable {
-            SqliteStore::open_service(&self.database, &self.vault)
+            SqliteStore::open_service(&self.database, &self.vault, self.chunking.clone())
         } else {
-            SqliteStore::open_existing(&self.database)
+            SqliteStore::open_existing_with_config(&self.database, self.chunking.clone())
         }
         .map_err(ServiceError::Storage)?;
         store
@@ -424,7 +502,8 @@ impl VaultService {
     }
 
     fn updating(&self) -> bool {
-        self.update.try_lock().is_err()
+        // Observation must never briefly acquire admission and reject a real index caller.
+        self.update.available_permits() == 0
     }
 
     fn status_with(&self, index_state: IndexState) -> ServiceStatus {
@@ -485,7 +564,7 @@ mod tests {
             files: vec![],
             query: "alpha".into(),
             mode: SearchMode::Keyword,
-            limit: 5,
+            limit: Some(5),
         };
         assert_eq!(
             service.search(search.clone()).await.unwrap_err().code(),
@@ -493,10 +572,62 @@ mod tests {
         );
         assert!(!service.status().await.unwrap().index_ready);
         release_tx.send(()).unwrap();
-        let completed = service.update.lock().await;
+        let completed = service.update.acquire().await.unwrap();
         drop(completed);
         assert!(service.status().await.unwrap().index_ready);
         assert_eq!(service.search(search).await.unwrap().len(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn observing_idle_state_never_occupies_index_admission() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root =
+            std::env::temp_dir().join(format!("fastervault-status-race-{}", std::process::id()));
+        let vault = root.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let service =
+            VaultService::open(&vault, &root.join("data"), Arc::new(FakeVectors::default()))
+                .await
+                .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+        let mut observers = Vec::new();
+        for _ in 0..4 {
+            let service = service.clone();
+            let stop = stop.clone();
+            let barrier = barrier.clone();
+            observers.push(std::thread::spawn(move || {
+                barrier.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::black_box(service.updating());
+                }
+            }));
+        }
+        barrier.wait();
+        let mut result = Ok(());
+        for _ in 0..50 {
+            if let Err(error) = service
+                .index(IndexRequest {
+                    vault_path: service.vault.clone(),
+                    files: vec![],
+                })
+                .await
+            {
+                result = Err(error);
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for observer in observers {
+            observer.join().unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert!(
+            result.is_ok(),
+            "state observation rejected the only index caller: {result:?}"
+        );
     }
 }

@@ -52,7 +52,7 @@ impl Fixture {
             vault_path: self.vault.clone(),
             query: query.into(),
             mode: vault_core::SearchMode::Keyword,
-            limit: 5,
+            limit: None,
             files: files.iter().map(PathBuf::from).collect(),
         }
     }
@@ -204,7 +204,7 @@ async fn bad_vault_scopes_and_queries_are_classified_without_writing() {
         ErrorCode::InvalidRequest
     );
     let mut query = f.search("alpha", &[]);
-    query.limit = 0;
+    query.limit = Some(0);
     assert_eq!(
         service.search(query).await.unwrap_err().code(),
         ErrorCode::InvalidRequest
@@ -1015,4 +1015,148 @@ async fn missing_existing_collection_during_pending_is_not_recreated_by_retry() 
         service.status().await.unwrap().index_state,
         vault_core::IndexState::NeedsRepair
     );
+}
+
+#[tokio::test]
+async fn dual_vector_and_hybrid_queries_fuse_once_and_keep_filter_before_top_k() {
+    use vault_core::SearchMode;
+    use vaultd::retrieval::VectorField;
+    let f = Fixture::new();
+    f.write("a.md", "# Alpha\nbody\n");
+    f.write("b.md", "# Beta\nbody\n");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    let chunks = SqliteStore::open_existing(&f.data.join("metadata.sqlite"))
+        .unwrap()
+        .list()
+        .unwrap();
+    let a = chunks
+        .iter()
+        .find(|c| c.chunk.file_path == std::path::Path::new("a.md"))
+        .unwrap()
+        .chunk_id;
+    let b = chunks
+        .iter()
+        .find(|c| c.chunk.file_path == std::path::Path::new("b.md"))
+        .unwrap()
+        .chunk_id;
+    *f.vectors.title_hits.lock().unwrap() = Some(vec![(b, 0.01), (a, 0.001)]);
+    *f.vectors.body_hits.lock().unwrap() = Some(vec![(a, 900.0), (b, 800.0)]);
+    let mut request = f.search("Alpha", &[]);
+    request.mode = SearchMode::Semantic;
+    let hits = service.search(request.clone()).await.unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.stored.chunk_id).collect::<Vec<_>>(),
+        [b, a]
+    );
+    request.mode = SearchMode::Hybrid;
+    request.query = "unknown:Alpha \"unclosed".into();
+    let hits = service.search(request).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].stored.chunk_id, a);
+    assert_ne!(hits[0].stored.chunk_id, hits[1].stored.chunk_id);
+    *f.vectors.title_hits.lock().unwrap() = None;
+    *f.vectors.body_hits.lock().unwrap() = None;
+    let mut request = f.search("Alpha", &["a.md"]);
+    request.mode = SearchMode::Hybrid;
+    request.limit = Some(1);
+    f.vectors.search_calls.lock().unwrap().clear();
+    assert_eq!(service.search(request).await.unwrap()[0].stored.chunk_id, a);
+    let calls = f.vectors.search_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for field in [VectorField::Title, VectorField::Body] {
+        assert!(calls.contains(&(field, 20, vec![PathBuf::from("a.md")])));
+    }
+}
+
+#[tokio::test]
+async fn every_required_vector_channel_failure_is_an_error_without_keyword_fallback() {
+    use vault_core::SearchMode;
+    use vaultd::retrieval::VectorField;
+    let f = Fixture::new();
+    f.write("a.md", "Alpha body");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    for field in [VectorField::Title, VectorField::Body] {
+        *f.vectors.fail_search_field.lock().unwrap() = Some(field);
+        for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+            let mut request = f.search("Alpha", &[]);
+            request.mode = mode;
+            assert!(service.search(request).await.is_err());
+        }
+        assert_eq!(
+            service.search(f.search("Alpha", &[])).await.unwrap().len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_embedding_query_fails_before_contacting_any_channel() {
+    let f = Fixture::new();
+    f.write("a.md", "body");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    for mode in [
+        vault_core::SearchMode::Semantic,
+        vault_core::SearchMode::Hybrid,
+    ] {
+        let mut request = f.search(&"异步任务取消 ".repeat(1000), &[]);
+        request.mode = mode;
+        assert_eq!(
+            service.search(request).await.unwrap_err().code(),
+            ErrorCode::InvalidRequest
+        );
+    }
+    assert!(f.vectors.search_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_channel_candidates_are_rejected_even_when_outside_final_top_k() {
+    use vault_core::SearchMode;
+    use vaultd::retrieval::VectorField;
+    let f = Fixture::new();
+    f.write("a.md", "# Alpha\nbody\n");
+    f.write("b.md", "# Beta\nbody\n");
+    let service = f.service().await;
+    service.index(f.index(&[])).await.unwrap();
+    let chunks = SqliteStore::open_existing(&f.data.join("metadata.sqlite"))
+        .unwrap()
+        .list()
+        .unwrap();
+    let a = chunks
+        .iter()
+        .find(|c| c.chunk.file_path == std::path::Path::new("a.md"))
+        .unwrap()
+        .chunk_id;
+    let b = chunks
+        .iter()
+        .find(|c| c.chunk.file_path == std::path::Path::new("b.md"))
+        .unwrap()
+        .chunk_id;
+    for mode in [SearchMode::Semantic, SearchMode::Hybrid] {
+        let mut request = f.search("Alpha", &["a.md"]);
+        request.mode = mode;
+        request.limit = Some(1);
+        *f.vectors.title_hits.lock().unwrap() = Some(vec![(a, 0.9)]);
+        *f.vectors.body_hits.lock().unwrap() = Some(vec![(a, 0.9)]);
+        assert_eq!(
+            service.search(request.clone()).await.unwrap()[0]
+                .stored
+                .chunk_id,
+            a
+        );
+        for field in [VectorField::Title, VectorField::Body] {
+            for bad_id in [b, i64::MAX] {
+                *f.vectors.title_hits.lock().unwrap() = Some(vec![(a, 0.9)]);
+                *f.vectors.body_hits.lock().unwrap() = Some(vec![(a, 0.9)]);
+                let target = match field {
+                    VectorField::Title => &f.vectors.title_hits,
+                    VectorField::Body => &f.vectors.body_hits,
+                };
+                *target.lock().unwrap() = Some(vec![(a, 0.9), (bad_id, 0.1)]);
+                assert!(service.search(request.clone()).await.is_err());
+            }
+        }
+    }
 }

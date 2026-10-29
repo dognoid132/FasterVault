@@ -5,13 +5,25 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
+use vaultd::{ChunkingConfig, qdrant::COLLECTION, retrieval::RankingConfig};
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     pub vault_path: PathBuf,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     pub listen_addr: SocketAddr,
+    #[serde(default = "default_collection")]
+    pub collection: String,
+    #[serde(default)]
+    pub chunking: ChunkingConfig,
+    #[serde(default)]
+    pub ranking: RankingConfig,
+}
+
+fn default_collection() -> String {
+    COLLECTION.to_owned()
 }
 
 fn default_data_dir() -> PathBuf {
@@ -37,6 +49,10 @@ impl Error for ConfigError {}
 
 impl DaemonConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.chunking
+            .validate()
+            .map_err(|error| ConfigError::new(error.to_string()))?;
+        self.ranking.validate().map_err(ConfigError::new)?;
         if !self.vault_path.is_dir() {
             return Err(ConfigError::new(format!(
                 "vault_path is not a directory: {}",
@@ -101,6 +117,9 @@ mod tests {
                 vault_path: env::current_dir().unwrap(),
                 data_dir: super::default_data_dir(),
                 listen_addr: address.parse().unwrap(),
+                collection: super::default_collection(),
+                chunking: Default::default(),
+                ranking: Default::default(),
             };
             assert!(
                 config
@@ -119,6 +138,9 @@ mod tests {
                 vault_path: env::current_dir().unwrap(),
                 data_dir: super::default_data_dir(),
                 listen_addr: address.parse().unwrap(),
+                collection: super::default_collection(),
+                chunking: Default::default(),
+                ranking: Default::default(),
             };
             config.validate().unwrap();
         }
@@ -144,7 +166,65 @@ mod tests {
 
         assert_eq!(config.vault_path, fs::canonicalize(&vault).unwrap());
         assert_eq!(config.listen_addr, "127.0.0.1:7878".parse().unwrap());
+        assert_eq!(config.collection, vaultd::qdrant::COLLECTION);
+        assert_eq!(config.chunking, vaultd::ChunkingConfig::default());
+        assert_eq!(config.ranking, vaultd::retrieval::RankingConfig::default());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_settings_override_only_supplied_fields() {
+        let config: DaemonConfig = toml::from_str(&format!(
+            r#"vault_path = {:?}
+listen_addr = "127.0.0.1:7878"
+collection = "fastervault_experiment"
+[chunking]
+max_tokens = 256
+[ranking]
+default_limit = 2
+candidate_count = 40
+title_weight = 1.0
+rrf_k = 30
+"#,
+            env::current_dir().unwrap()
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.collection, "fastervault_experiment");
+        assert_eq!(config.chunking.max_tokens, 256);
+        assert_eq!(config.chunking.target_tokens, 256);
+        assert_eq!(config.chunking.overlap_tokens, 32);
+        assert_eq!(config.chunking.title_tokens, 96);
+        assert_eq!(config.ranking.default_limit, 2);
+        assert_eq!(config.ranking.candidate_count, Some(40));
+        assert_eq!(config.ranking.title_weight, 1.0);
+        assert_eq!(config.ranking.rrf_k, 30);
+        assert_eq!(config.ranking.body_weight, 1.0);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_invalid_retrieval_settings() {
+        let root = temporary_directory("invalid-retrieval-config");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("vaultd.toml");
+        let base = format!("vault_path = {root:?}\nlisten_addr = \"127.0.0.1:0\"\n");
+        for (settings, expected) in [
+            ("collectoin = \"typo\"", "collectoin"),
+            ("[chunking]\nmax_token = 256", "max_token"),
+            ("[ranking]\ncandidate_counts = 40", "candidate_counts"),
+            ("[chunking]\nmax_tokens = 128", "chunking token budgets"),
+            ("[chunking]\nmax_tokens = 513", "chunking token budgets"),
+            ("[ranking]\ndefault_limit = 0", "retrieval limit"),
+            ("[ranking]\ndefault_limit = 51", "retrieval limit"),
+            ("[ranking]\ncandidate_count = 201", "retrieval limit"),
+            ("[ranking]\nrrf_k = 0", "RRF settings"),
+            ("[ranking]\ntitle_weight = nan", "weights"),
+        ] {
+            fs::write(&path, format!("{base}{settings}\n")).unwrap();
+            let error = load_config(&path).unwrap_err().to_string();
+            assert!(error.contains(expected), "{settings}: {error}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -154,6 +234,9 @@ mod tests {
             vault_path: temporary_directory("missing-vault"),
             data_dir: super::default_data_dir(),
             listen_addr: "127.0.0.1:7878".parse().unwrap(),
+            collection: super::default_collection(),
+            chunking: Default::default(),
+            ranking: Default::default(),
         };
 
         let error = config.validate().unwrap_err();

@@ -93,3 +93,64 @@ fn unreachable_cloud_prevents_listening_without_printing_secret() {
     .unwrap();
     f.fails("cannot contact Qdrant");
 }
+
+#[test]
+fn daemon_passes_custom_chunking_to_storage_before_contacting_cloud() {
+    use std::io::Write;
+    let f = Fixture::new();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&f.config).unwrap(),
+        "collection = \"fastervault_custom\"\n[chunking]\nmax_tokens = 256\n[ranking]\ndefault_limit = 2"
+    ).unwrap();
+    fs::write(
+        &f.cloud,
+        "endpoint = \"https://127.0.0.1:1\"\napi_key = \"SENTINEL_SECRET\"\n",
+    )
+    .unwrap();
+    f.fails("cannot contact Qdrant");
+    let custom = vaultd::ChunkingConfig {
+        max_tokens: 256,
+        ..Default::default()
+    };
+    assert!(
+        vaultd::storage::SqliteStore::open_existing_with_config(
+            &f.root.join("data/metadata.sqlite"),
+            custom,
+        )
+        .is_ok()
+    );
+    assert!(
+        vaultd::storage::SqliteStore::open_existing(&f.root.join("data/metadata.sqlite"),).is_err()
+    );
+}
+
+#[test]
+fn missing_or_modified_tokenizer_requires_explicit_initialization_before_listening() {
+    let f = Fixture::new();
+    fs::write(
+        &f.cloud,
+        "endpoint = \"https://127.0.0.1:1\"\napi_key = \"SENTINEL_SECRET\"\n",
+    )
+    .unwrap();
+    let asset = f.root.join("tokenizer.json");
+    for (bytes, expected) in [
+        (None, "prepare_tokenizer"),
+        (Some("{}"), "checksum mismatch"),
+    ] {
+        if let Some(bytes) = bytes {
+            fs::write(&asset, bytes).unwrap();
+        }
+        let output = f
+            .command()
+            .arg("--qdrant-config")
+            .arg(&f.cloud)
+            .env("FASTERVAULT_TOKENIZER", &asset)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(log.contains(expected), "{log}");
+        assert!(!log.contains("vaultd listening"));
+        assert!(!log.contains("SENTINEL_SECRET"));
+    }
+}
