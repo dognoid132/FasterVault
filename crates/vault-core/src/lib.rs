@@ -34,6 +34,8 @@ impl IndexState {
 pub struct NoteChunk {
     pub file_path: std::path::PathBuf,
     pub title: Option<String>,
+    #[serde(default)]
+    pub heading_path: Vec<String>,
     pub text: String,
     /// Zero-based source byte offset, inclusive.
     pub start_byte: usize,
@@ -107,8 +109,9 @@ pub struct SearchRequest {
     pub mode: SearchMode,
     #[serde(default)]
     pub files: Vec<std::path::PathBuf>,
-    #[serde(default = "default_search_limit")]
-    pub limit: usize,
+    /// Omit to use the daemon's configured default result count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,10 +120,7 @@ pub enum SearchMode {
     #[default]
     Keyword,
     Semantic,
-}
-
-fn default_search_limit() -> usize {
-    5
+    Hybrid,
 }
 
 /// SQLite, vector updates and keyword publication must all succeed.

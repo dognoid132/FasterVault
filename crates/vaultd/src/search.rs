@@ -27,9 +27,9 @@ use tantivy::{
     tokenizer::{LowerCaser, TextAnalyzer, Token, TokenFilter, TokenStream, Tokenizer},
 };
 use tantivy_jieba::JiebaTokenizer;
-use vault_core::{RebuildSummary, SearchHit};
+use vault_core::{RebuildSummary, SearchHit, StoredChunk};
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 const ANALYZER_VERSION: &str = "jieba-search-unicode-words-lower-v1";
 const TOKENIZER_NAME: &str = "vault_bilingual";
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -108,6 +108,7 @@ struct Manifest {
     vault_root: String,
     fingerprint: String,
     indexed_chunks: usize,
+    profile: String,
 }
 
 /// Rebuilds and searches immutable index generations from SQLite snapshots.
@@ -220,7 +221,7 @@ impl SearchIndex {
     }
 
     pub(crate) fn validate_target(&self, store: &mut SqliteStore) -> Result<RebuildSummary> {
-        let view = self.open_snapshot(store, || Ok(()))?;
+        let view = self.open_snapshot(store, &[], || Ok(()))?;
         validate_documents(&view.reader.searcher(), &view.fields, &view.snapshot.chunks)?;
         Ok(RebuildSummary {
             generation: current_generation(&self.directory)?.ok_or(SearchError::Missing)?,
@@ -245,9 +246,14 @@ impl SearchIndex {
         after_build: impl FnOnce() -> Result<()>,
     ) -> Result<RebuildSummary> {
         // Release the initial read transaction before the expensive index build.
-        let (vault_root, fingerprint, chunks) = {
+        let (vault_root, fingerprint, chunks, profile) = {
             let snapshot = store.read_snapshot()?;
-            (snapshot.vault_root, snapshot.fingerprint, snapshot.chunks)
+            (
+                snapshot.vault_root,
+                snapshot.fingerprint,
+                snapshot.chunks,
+                snapshot.profile,
+            )
         };
         let directory = resolve_index_path(&self.directory)?;
         if directory.starts_with(&vault_root) {
@@ -394,7 +400,21 @@ impl SearchIndex {
             let mut document = TantivyDocument::default();
             document.add_i64(fields.chunk_id, stored.chunk_id);
             document.add_text(fields.chunk_hash, chunk_hash(stored));
-            document.add_text(fields.title, stored.chunk.title.as_deref().unwrap_or(""));
+            document.add_text(
+                fields.title,
+                std::iter::once(
+                    stored
+                        .chunk
+                        .file_path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+                .chain(stored.chunk.heading_path.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" / "),
+            );
             document.add_text(fields.text, &stored.chunk.text);
             document.add_text(fields.file_path, path_text(&stored.chunk.file_path)?);
             writer.add_document(document)?;
@@ -408,6 +428,7 @@ impl SearchIndex {
             vault_root: vault_root.clone(),
             fingerprint: fingerprint.clone(),
             indexed_chunks: chunks.len(),
+            profile,
         };
         let mut metadata = File::create(path.join("snapshot.json"))?;
         metadata.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
@@ -485,107 +506,24 @@ impl SearchIndex {
         if input.trim().is_empty() {
             return Err(bad_request("query must contain searchable terms"));
         }
-        let view = self.open_snapshot(store, after_lock)?;
-        let snapshot = &view.snapshot;
-        let index = &view.index;
-        let fields = &view.fields;
-        let searcher = view.reader.searcher();
-        let paths = selected_paths(&snapshot.files, requested)?;
-        let mut parser = QueryParser::for_index(index, vec![fields.title, fields.text]);
-        parser.set_conjunction_by_default();
-        let ast = query_grammar::parse_query(input)
-            .map_err(|e| bad_request(format!("invalid query syntax: {e:?}")))?;
-        // Validate the complete native grammar before adjusting ordinary literal semantics.
-        parser
-            .build_query_from_user_input_ast(ast.clone())
-            .map_err(|e| bad_request(format!("invalid query: {e}")))?;
-        let mut analyzer = analyzer();
-        let mut query = compile_query(ast, &parser, fields, &mut analyzer)?;
-        let mut terms = 0;
-        query.query_terms(&mut |_, _| terms += 1);
-        if terms == 0 {
-            return Err(bad_request("query must contain searchable terms"));
-        }
-        if !paths.is_empty() {
-            let filter = BooleanQuery::union(
-                paths
-                    .iter()
-                    .map(|path| {
-                        Box::new(TermQuery::new(
-                            Term::from_field_text(fields.file_path, path),
-                            IndexRecordOption::Basic,
-                        )) as Box<dyn Query>
-                    })
-                    .collect(),
-            );
-            query = Box::new(BooleanQuery::intersection(vec![
-                query,
-                Box::new(ConstScoreQuery::new(Box::new(filter), 0.0)),
-            ]));
-        }
-        let by_id: HashMap<_, _> = snapshot
-            .chunks
-            .iter()
-            .map(|stored| (stored.chunk_id, stored))
-            .collect();
-        let top = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
-        let mut hits = Vec::with_capacity(top.len());
-        for (score, address) in top {
-            let document: TantivyDocument = searcher.doc(address)?;
-            let id = document
-                .get_first(fields.chunk_id)
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| invalid("index document has no chunk ID"))?;
-            let stored = by_id
-                .get(&id)
-                .ok_or_else(|| invalid("indexed chunk is missing from SQLite"))?;
-            // A retained chunk can belong to a newer file revision; identity is its stable ID.
-            if !score.is_finite() {
-                return Err(invalid("indexed score is invalid"));
-            }
-            hits.push(SearchHit {
-                score,
-                stored: (*stored).clone(),
-            });
-        }
-        Ok(hits)
+        let view = self.open_snapshot(store, requested, after_lock)?;
+        let candidates = view.keyword(
+            input,
+            limit,
+            false,
+            crate::retrieval::RankingConfig::default().title_boost,
+        )?;
+        view.hydrate(candidates)
     }
-    /// Pins the same validated SQLite snapshot while the vector adapter returns IDs.
-    pub(crate) fn semantic_search(
+
+    /// Pins one snapshot for all keyword/vector channels and the final source lookup.
+    pub(crate) fn query_session<'a>(
         &self,
-        store: &mut SqliteStore,
+        store: &'a mut SqliteStore,
         requested: &[PathBuf],
-        query: impl FnOnce(&[PathBuf]) -> Result<Vec<(i64, f32)>>,
-    ) -> Result<Vec<SearchHit>> {
+    ) -> Result<ValidatedIndex<'a>> {
         store.require_no_pending()?;
-        let view = self.open_snapshot(store, || Ok(()))?;
-        let paths = selected_paths(&view.snapshot.files, requested)?;
-        let files: Vec<_> = paths.iter().map(PathBuf::from).collect();
-        let by_id: HashMap<_, _> = view
-            .snapshot
-            .chunks
-            .iter()
-            .map(|chunk| (chunk.chunk_id, chunk))
-            .collect();
-        let mut seen = BTreeSet::new();
-        query(&files)?
-            .into_iter()
-            .map(|(id, score)| {
-                let stored = by_id.get(&id).ok_or_else(|| {
-                    invalid("Qdrant chunk is missing from SQLite; index state is incomplete")
-                })?;
-                if !score.is_finite()
-                    || !seen.insert(id)
-                    || (!paths.is_empty() && !paths.contains(path_text(&stored.chunk.file_path)?))
-                {
-                    return Err(invalid("Qdrant returned an invalid or out-of-scope result"));
-                }
-                Ok(SearchHit {
-                    score,
-                    stored: (*stored).clone(),
-                })
-            })
-            .collect()
+        self.open_snapshot(store, requested, || Ok(()))
     }
 
     /// Validates the same snapshot and index metadata used by search, without a fake query.
@@ -607,6 +545,7 @@ impl SearchIndex {
     fn open_snapshot<'a>(
         &self,
         store: &'a mut SqliteStore,
+        requested: &[PathBuf],
         after_lock: impl FnOnce() -> Result<()>,
     ) -> Result<ValidatedIndex<'a>> {
         match fs::symlink_metadata(self.directory.join("CURRENT")) {
@@ -633,6 +572,9 @@ impl SearchIndex {
                 "index belongs to another Vault; use the correct index directory",
             ));
         }
+        if manifest.profile != snapshot.profile {
+            return Err(invalid("keyword index profile mismatch; use fresh storage"));
+        }
         if manifest.fingerprint != snapshot.fingerprint {
             return Err(SearchError::Stale);
         }
@@ -641,8 +583,10 @@ impl SearchIndex {
                 "index document count does not match its snapshot; run rebuild",
             ));
         }
+        let paths = selected_paths(&snapshot.files, requested)?;
         Ok(ValidatedIndex {
             snapshot,
+            paths,
             fields,
             index,
             reader,
@@ -652,12 +596,151 @@ impl SearchIndex {
 }
 
 // Fields drop in declaration order: release the file lock only after the index reader.
-struct ValidatedIndex<'a> {
+pub(crate) struct ValidatedIndex<'a> {
     snapshot: ReadSnapshot<'a>,
+    paths: BTreeSet<String>,
     fields: Fields,
     index: Index,
     reader: tantivy::IndexReader,
     _access_lock: File,
+}
+
+impl ValidatedIndex<'_> {
+    pub(crate) fn files(&self) -> Vec<PathBuf> {
+        self.paths.iter().map(PathBuf::from).collect()
+    }
+
+    pub(crate) fn keyword(
+        &self,
+        input: &str,
+        limit: usize,
+        natural: bool,
+        title_boost: f32,
+    ) -> Result<Vec<(i64, f32)>> {
+        if !(1..=200).contains(&limit) || !title_boost.is_finite() || title_boost <= 0.0 {
+            return Err(bad_request("invalid candidate limit or title boost"));
+        }
+        let fields = &self.fields;
+        let mut parser = QueryParser::for_index(&self.index, vec![fields.title, fields.text]);
+        parser.set_conjunction_by_default();
+        parser.set_field_boost(fields.title, title_boost);
+        let mut analyzer = analyzer();
+        let mut query: Box<dyn Query> = if natural {
+            let mut stream = analyzer.token_stream(input);
+            let mut words = BTreeSet::new();
+            while stream.advance() {
+                words.insert(stream.token().text.clone());
+            }
+            if words.is_empty() {
+                return Ok(vec![]);
+            }
+            Box::new(BooleanQuery::union(
+                words
+                    .into_iter()
+                    .flat_map(|word| {
+                        [fields.title, fields.text].into_iter().map(move |field| {
+                            let term = Box::new(TermQuery::new(
+                                Term::from_field_text(field, &word),
+                                IndexRecordOption::WithFreqs,
+                            )) as Box<dyn Query>;
+                            if field == fields.title {
+                                Box::new(BoostQuery::new(term, title_boost)) as Box<dyn Query>
+                            } else {
+                                term
+                            }
+                        })
+                    })
+                    .collect(),
+            ))
+        } else {
+            let ast = query_grammar::parse_query(input)
+                .map_err(|e| bad_request(format!("invalid query syntax: {e:?}")))?;
+            parser
+                .build_query_from_user_input_ast(ast.clone())
+                .map_err(|e| bad_request(format!("invalid query: {e}")))?;
+            compile_query(ast, &parser, fields, &mut analyzer, title_boost)?
+        };
+        let mut terms = 0;
+        query.query_terms(&mut |_, _| terms += 1);
+        if terms == 0 {
+            return Err(bad_request("query must contain searchable terms"));
+        }
+        if !self.paths.is_empty() {
+            let filter = BooleanQuery::union(
+                self.paths
+                    .iter()
+                    .map(|path| {
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(fields.file_path, path),
+                            IndexRecordOption::Basic,
+                        )) as Box<dyn Query>
+                    })
+                    .collect(),
+            );
+            query = Box::new(BooleanQuery::intersection(vec![
+                query,
+                Box::new(ConstScoreQuery::new(Box::new(filter), 0.0)),
+            ]));
+        }
+        let searcher = self.reader.searcher();
+        let mut candidates: Vec<(i64, f32)> = searcher
+            .search(&query, &TopDocs::with_limit(limit).order_by_score())?
+            .into_iter()
+            .map(|(score, address)| {
+                let document: TantivyDocument = searcher.doc(address)?;
+                let id = document
+                    .get_first(fields.chunk_id)
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| invalid("index document has no chunk ID"))?;
+                Ok((id, score))
+            })
+            .collect::<Result<_>>()?;
+        candidates.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
+        Ok(candidates)
+    }
+
+    pub(crate) fn resolve_candidates(
+        &self,
+        candidates: &[(i64, f32)],
+    ) -> Result<Vec<&StoredChunk>> {
+        let mut seen = BTreeSet::new();
+        candidates
+            .iter()
+            .map(|(id, score)| {
+                // read_chunks orders this snapshot by chunk_id; reuse it without a lookup table.
+                let index = self
+                    .snapshot
+                    .chunks
+                    .binary_search_by_key(id, |chunk| chunk.chunk_id)
+                    .map_err(|_| {
+                        invalid("retrieved chunk is missing from SQLite; index state is incomplete")
+                    })?;
+                let stored = &self.snapshot.chunks[index];
+                if !score.is_finite()
+                    || !seen.insert(*id)
+                    || (!self.paths.is_empty()
+                        && !self.paths.contains(path_text(&stored.chunk.file_path)?))
+                {
+                    return Err(invalid(
+                        "retrieval returned an invalid or out-of-scope result",
+                    ));
+                }
+                Ok(stored)
+            })
+            .collect()
+    }
+
+    pub(crate) fn hydrate(&self, candidates: Vec<(i64, f32)>) -> Result<Vec<SearchHit>> {
+        Ok(self
+            .resolve_candidates(&candidates)?
+            .into_iter()
+            .zip(candidates)
+            .map(|(stored, (_, score))| SearchHit {
+                score,
+                stored: stored.clone(),
+            })
+            .collect())
+    }
 }
 
 struct Fields {
@@ -697,6 +780,7 @@ fn compile_query(
     parser: &QueryParser,
     fields: &Fields,
     analyzer: &mut TextAnalyzer,
+    title_boost: f32,
 ) -> Result<Box<dyn Query>> {
     match ast {
         UserInputAst::Clause(children) => {
@@ -705,14 +789,14 @@ fn compile_query(
                 .map(|(occur, child)| {
                     Ok((
                         occur.unwrap_or(Occur::Must),
-                        compile_query(child, parser, fields, analyzer)?,
+                        compile_query(child, parser, fields, analyzer, title_boost)?,
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(Box::new(BooleanQuery::new(clauses)))
         }
         UserInputAst::Boost(child, boost) => Ok(Box::new(BoostQuery::new(
-            compile_query(*child, parser, fields, analyzer)?,
+            compile_query(*child, parser, fields, analyzer, title_boost)?,
             boost.0 as f32,
         ))),
         UserInputAst::Leaf(leaf) => {
@@ -743,10 +827,17 @@ fn compile_query(
                                 searchable_fields
                                     .iter()
                                     .map(|field| {
-                                        Box::new(TermQuery::new(
+                                        let term = Box::new(TermQuery::new(
                                             Term::from_field_text(*field, &word),
                                             IndexRecordOption::WithFreqs,
-                                        )) as Box<dyn Query>
+                                        ))
+                                            as Box<dyn Query>;
+                                        if *field == fields.title {
+                                            Box::new(BoostQuery::new(term, title_boost))
+                                                as Box<dyn Query>
+                                        } else {
+                                            term
+                                        }
                                     })
                                     .collect(),
                             )) as Box<dyn Query>
@@ -886,10 +977,11 @@ fn prepare_replay_generation(directory: &Path, generation: &str) -> Result<Pendi
     Ok(pending)
 }
 
-fn chunk_hash(stored: &vault_core::StoredChunk) -> String {
+fn chunk_hash(stored: &StoredChunk) -> String {
     // Position and file revision come from SQLite; neither changes indexed content.
     let bytes = serde_json::to_vec(&(
         &stored.chunk.title,
+        &stored.chunk.heading_path,
         &stored.chunk.text,
         &stored.chunk.file_path,
     ))
@@ -900,7 +992,7 @@ fn chunk_hash(stored: &vault_core::StoredChunk) -> String {
 fn validate_documents(
     searcher: &tantivy::Searcher,
     fields: &Fields,
-    chunks: &[vault_core::StoredChunk],
+    chunks: &[StoredChunk],
 ) -> Result<()> {
     let mut expected: HashMap<_, _> = chunks.iter().map(|c| (c.chunk_id, chunk_hash(c))).collect();
     for (segment, reader) in searcher.segment_readers().iter().enumerate() {
@@ -1062,8 +1154,12 @@ mod tests {
     #[test]
     fn replay_accepts_already_published_target_and_rejects_same_count_wrong_ids() {
         let f = Fixture::new();
-        let mut store =
-            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let mut store = SqliteStore::open_service(
+            &f.db,
+            &fs::canonicalize(&f.vault).unwrap(),
+            crate::ChunkingConfig::default(),
+        )
+        .unwrap();
         let index = f.index();
         store.import_pending(&f.vault, &[]).unwrap();
         let pending = store.pending().unwrap().unwrap();
@@ -1112,8 +1208,12 @@ mod tests {
     fn replay_reclaims_only_its_reserved_build_and_preserves_unknown_files() {
         for partial in [false, true] {
             let f = Fixture::new();
-            let mut store =
-                SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+            let mut store = SqliteStore::open_service(
+                &f.db,
+                &fs::canonicalize(&f.vault).unwrap(),
+                crate::ChunkingConfig::default(),
+            )
+            .unwrap();
             let index = f.index();
             store.import_pending(&f.vault, &[]).unwrap();
             let pending = store.pending().unwrap().unwrap();

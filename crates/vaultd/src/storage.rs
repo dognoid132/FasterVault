@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vault_core::{ChunkChangeSummary, ImportSummary, NoteChunk, StoredChunk};
 
-use crate::{PreparedDocument, files::VaultFiles, prepare_documents};
+use crate::{ChunkingConfig, PreparedDocument, files::VaultFiles, prepare_documents_with_config};
 
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 const APPLICATION_ID: i64 = 0x46564c54;
 const SCHEMA: &str = "
+CREATE TABLE index_config (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), profile TEXT NOT NULL);
 CREATE TABLE metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     vault_root TEXT NOT NULL,
@@ -35,6 +36,7 @@ CREATE TABLE chunks (
     file_id INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     title TEXT,
+    heading_path TEXT NOT NULL DEFAULT '[]',
     text TEXT NOT NULL,
     start_byte INTEGER NOT NULL CHECK (start_byte >= 0),
     end_byte INTEGER NOT NULL CHECK (end_byte > start_byte),
@@ -49,7 +51,7 @@ CREATE TABLE pending_update (
 ";
 const SELECT_CHUNKS: &str = "
 SELECT c.chunk_id, f.file_id, f.revision, f.file_path, c.title, c.text,
-       c.start_byte, c.end_byte, c.start_line, c.end_line
+       c.start_byte, c.end_byte, c.start_line, c.end_line, c.heading_path
 FROM chunks c JOIN files f ON f.file_id = c.file_id";
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -115,6 +117,7 @@ pub(crate) struct ReadSnapshot<'a> {
     _transaction: rusqlite::Transaction<'a>,
     pub vault_root: String,
     pub fingerprint: String,
+    pub profile: String,
     pub files: BTreeSet<String>,
     pub chunks: Vec<StoredChunk>,
 }
@@ -142,6 +145,7 @@ pub struct ImportOutcome {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingUpdate {
     pub format: u32,
+    pub profile: String,
     pub vault_root: String,
     pub files: Vec<PathBuf>,
     pub outcome: ImportOutcome,
@@ -159,6 +163,7 @@ pub struct SqliteStore {
     database_path: PathBuf,
     writable: bool,
     service_access: bool,
+    config: ChunkingConfig,
 }
 
 impl SqliteStore {
@@ -183,6 +188,7 @@ impl SqliteStore {
     }
 
     pub(crate) fn read_snapshot(&mut self) -> Result<ReadSnapshot<'_>> {
+        let profile = self.config.fingerprint();
         let transaction = self.connection.transaction()?;
         let vault_root: String = transaction
             .query_row(
@@ -198,6 +204,7 @@ impl SqliteStore {
             _transaction: transaction,
             vault_root,
             fingerprint,
+            profile,
             files,
             chunks,
         })
@@ -205,6 +212,11 @@ impl SqliteStore {
 
     /// Creates parent directories and initializes only an empty database.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_config(path, ChunkingConfig::default())
+    }
+
+    pub fn open_with_config(path: &Path, config: ChunkingConfig) -> Result<Self> {
+        config.validate()?;
         validate_database_path(path)?;
         if let Some(parent) = path
             .parent()
@@ -235,32 +247,45 @@ impl SqliteStore {
                 return Err(StoreError::Invalid("unrecognized database format".into()));
             }
             transaction.execute_batch(SCHEMA)?;
+            transaction.execute(
+                "INSERT INTO index_config VALUES (1, ?1)",
+                [config.fingerprint()],
+            )?;
             transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         validate_schema(&transaction)?;
+        validate_profile(&transaction, &config)?;
         transaction.commit()?;
         Ok(Self {
             connection,
             database_path,
             writable: true,
             service_access: false,
+            config,
         })
     }
 
     /// Opens an existing snapshot without creating or changing its schema.
     pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::open_existing_with_config(path, ChunkingConfig::default())
+    }
+
+    pub fn open_existing_with_config(path: &Path, config: ChunkingConfig) -> Result<Self> {
+        config.validate()?;
         validate_database_path(path)?;
         let database_path = database_path(path, false)?;
         let connection =
             Connection::open_with_flags(&database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         configure(&connection)?;
         validate_schema(&connection)?;
+        validate_profile(&connection, &config)?;
         Ok(Self {
             connection,
             database_path,
             writable: false,
             service_access: false,
+            config,
         })
     }
 
@@ -325,7 +350,7 @@ impl SqliteStore {
         self.require_no_pending()?;
         let vault = VaultFiles::new(root)?;
         let root = path_text(vault.root())?.to_owned();
-        let documents = prepare_documents(&vault, requested)?
+        let documents = prepare_documents_with_config(&vault, requested, &self.config)?
             .into_iter()
             .map(|document| {
                 let hash = format!("{:x}", Sha256::digest(document.source.text.as_bytes()));
@@ -437,7 +462,8 @@ impl SqliteStore {
         };
         if persist && outcome.changes.before.as_deref() != Some(outcome.changes.after.as_str()) {
             let pending = PendingUpdate {
-                format: 1,
+                format: 2,
+                profile: self.config.fingerprint(),
                 vault_root: root,
                 files: requested.to_vec(),
                 outcome: outcome.clone(),
@@ -451,8 +477,8 @@ impl SqliteStore {
         Ok(outcome)
     }
 
-    pub(crate) fn open_service(path: &Path, root: &Path) -> Result<Self> {
-        let mut store = Self::open(path)?;
+    pub(crate) fn open_service(path: &Path, root: &Path, config: ChunkingConfig) -> Result<Self> {
+        let mut store = Self::open_with_config(path, config)?;
         let _guard = try_import_lock(&store.database_path)?;
         store.check_vault(root)?;
         let transaction = store
@@ -523,7 +549,8 @@ impl SqliteStore {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         };
-        if pending.format != 1
+        if pending.format != 2
+            || pending.profile != snapshot.profile
             || pending.vault_root != snapshot.vault_root
             || changes.after != snapshot.fingerprint
             || !fingerprint_valid(&changes.after)
@@ -688,6 +715,18 @@ fn configure(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn validate_profile(connection: &Connection, config: &ChunkingConfig) -> Result<()> {
+    let profile: String = connection.query_row(
+        "SELECT profile FROM index_config WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    if profile != config.fingerprint() {
+        return Err(StoreError::Invalid("index profile mismatch; initialize fresh storage instead of reusing unchanged file hashes".into()));
+    }
+    Ok(())
+}
+
 fn validate_schema(connection: &Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != SCHEMA_VERSION {
@@ -749,7 +788,12 @@ fn snapshot_identity(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let encoded = serde_json::to_vec(&(SCHEMA_VERSION, root, &files, chunks))?;
+    let profile: String = connection.query_row(
+        "SELECT profile FROM index_config WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let encoded = serde_json::to_vec(&(SCHEMA_VERSION, profile, root, &files, chunks))?;
     Ok((
         format!("{:x}", Sha256::digest(&encoded)),
         files.into_iter().map(|(_, path, _, _)| path).collect(),
@@ -811,7 +855,11 @@ fn import_document(
     let mut exact: HashMap<_, VecDeque<usize>> = HashMap::new();
     for (index, stored) in old.iter().enumerate() {
         exact
-            .entry((stored.chunk.title.as_ref(), stored.chunk.text.as_str()))
+            .entry((
+                stored.chunk.title.as_ref(),
+                stored.chunk.heading_path.as_slice(),
+                stored.chunk.text.as_str(),
+            ))
             .or_default()
             .push_back(index);
     }
@@ -820,7 +868,11 @@ fn import_document(
         .iter()
         .map(|chunk| {
             exact
-                .get_mut(&(chunk.title.as_ref(), chunk.text.as_str()))
+                .get_mut(&(
+                    chunk.title.as_ref(),
+                    chunk.heading_path.as_slice(),
+                    chunk.text.as_str(),
+                ))
                 .and_then(VecDeque::pop_front)
         })
         .collect();
@@ -850,7 +902,7 @@ fn import_document(
             params![shift, file_id],
         )?;
     }
-    let mut insert = transaction.prepare("INSERT INTO chunks (file_id, ordinal, title, text, start_byte, end_byte, start_line, end_line) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+    let mut insert = transaction.prepare("INSERT INTO chunks (file_id, ordinal, title, text, start_byte, end_byte, start_line, end_line, heading_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
     for (ordinal, (chunk, previous)) in document.chunks.iter().zip(&matched).enumerate() {
         if let Some(index) = previous {
             transaction.execute("UPDATE chunks SET ordinal = ?1, start_byte = ?2, end_byte = ?3, start_line = ?4, end_line = ?5 WHERE chunk_id = ?6", params![sql_integer(ordinal)?, sql_integer(chunk.start_byte)?, sql_integer(chunk.end_byte)?, sql_integer(chunk.start_line)?, sql_integer(chunk.end_line)?, old[*index].chunk_id])?;
@@ -870,7 +922,8 @@ fn import_document(
                 sql_integer(chunk.start_byte)?,
                 sql_integer(chunk.end_byte)?,
                 sql_integer(chunk.start_line)?,
-                sql_integer(chunk.end_line)?
+                sql_integer(chunk.end_line)?,
+                serde_json::to_string(&chunk.heading_path)?
             ])?;
         }
     }
@@ -900,6 +953,16 @@ fn stored_chunk(row: &Row<'_>) -> rusqlite::Result<StoredChunk> {
         chunk: NoteChunk {
             file_path: PathBuf::from(row.get::<_, String>(3)?),
             title: row.get(4)?,
+            heading_path: {
+                let json: String = row.get(10)?;
+                serde_json::from_str(&json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        10,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?
+            },
             text: row.get(5)?,
             start_byte: read_position(row, 6)?,
             end_byte: read_position(row, 7)?,
@@ -978,15 +1041,23 @@ mod tests {
     #[test]
     fn pending_commit_survives_reopen_and_refuses_replacement() {
         let f = Fixture::new();
-        let mut store =
-            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let mut store = SqliteStore::open_service(
+            &f.db,
+            &fs::canonicalize(&f.vault).unwrap(),
+            crate::ChunkingConfig::default(),
+        )
+        .unwrap();
         store.import_pending(&f.vault, &[]).unwrap();
         let original = store.pending().unwrap().unwrap();
         fs::write(f.vault.join("note.md"), "later disk contents").unwrap();
         assert!(store.import_pending(&f.vault, &[]).is_err());
         drop(store);
-        let mut reopened =
-            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let mut reopened = SqliteStore::open_service(
+            &f.db,
+            &fs::canonicalize(&f.vault).unwrap(),
+            crate::ChunkingConfig::default(),
+        )
+        .unwrap();
         let pending = reopened.pending().unwrap().unwrap();
         assert_eq!(
             serde_json::to_value(&pending).unwrap(),
@@ -1000,8 +1071,12 @@ mod tests {
     #[test]
     fn pending_insert_failure_rolls_back_snapshot_and_binding() {
         let f = Fixture::new();
-        let mut store =
-            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let mut store = SqliteStore::open_service(
+            &f.db,
+            &fs::canonicalize(&f.vault).unwrap(),
+            crate::ChunkingConfig::default(),
+        )
+        .unwrap();
         store.connection.execute_batch("CREATE TRIGGER fail_pending BEFORE INSERT ON pending_update BEGIN SELECT RAISE(ABORT, 'injected pending failure'); END;").unwrap();
         assert!(store.import_pending(&f.vault, &[]).is_err());
         assert!(store.list().unwrap().is_empty());
@@ -1028,8 +1103,12 @@ mod tests {
     #[test]
     fn metadata_and_empty_file_changes_are_pending_but_unchanged_import_is_not() {
         let f = Fixture::new();
-        let mut store =
-            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let mut store = SqliteStore::open_service(
+            &f.db,
+            &fs::canonicalize(&f.vault).unwrap(),
+            crate::ChunkingConfig::default(),
+        )
+        .unwrap();
         for text in ["version 1", "---\ntag: one\n---\nversion 1", ""] {
             fs::write(f.vault.join("note.md"), text).unwrap();
             store.import_pending(&f.vault, &[]).unwrap();
@@ -1052,14 +1131,19 @@ mod tests {
     #[test]
     fn invalid_pending_format_vault_or_target_is_never_replayed_or_overwritten() {
         let f = Fixture::new();
-        let mut store =
-            SqliteStore::open_service(&f.db, &fs::canonicalize(&f.vault).unwrap()).unwrap();
+        let mut store = SqliteStore::open_service(
+            &f.db,
+            &fs::canonicalize(&f.vault).unwrap(),
+            crate::ChunkingConfig::default(),
+        )
+        .unwrap();
         store.import_pending(&f.vault, &[]).unwrap();
         let original = store.pending().unwrap().unwrap();
-        for field in ["format", "vault", "target", "operations"] {
+        for field in ["format", "profile", "vault", "target", "operations"] {
             let mut pending = original.clone();
             match field {
                 "format" => pending.format = 99,
+                "profile" => pending.profile = "0".repeat(64),
                 "vault" => pending.vault_root = "/different/vault".into(),
                 "target" => pending.outcome.changes.after = "0".repeat(64),
                 _ => pending.outcome.changes.upsert[0].chunk.text = "tampered".into(),

@@ -67,11 +67,16 @@ impl DiskVectors {
 }
 #[async_trait]
 impl VectorStore for DiskVectors {
-    async fn ensure_ready(&self, root: &Path, allow_create: bool) -> Result<bool, QdrantError> {
+    async fn ensure_ready(
+        &self,
+        root: &Path,
+        allow_create: bool,
+        profile: &str,
+    ) -> Result<bool, QdrantError> {
         if self.stage == "before_sql" && self.checks.fetch_add(1, Ordering::SeqCst) == 1 {
             self.pause();
         }
-        self.inner.ensure_ready(root, allow_create).await
+        self.inner.ensure_ready(root, allow_create, profile).await
     }
     async fn apply(&self, upsert: &[StoredChunk], deleted: &[i64]) -> Result<(), QdrantError> {
         if self.stage == "after_sql" {
@@ -97,10 +102,11 @@ impl VectorStore for DiskVectors {
     async fn search(
         &self,
         query: &str,
+        field: vaultd::retrieval::VectorField,
         limit: usize,
         files: &[PathBuf],
     ) -> Result<Vec<(i64, f32)>, QdrantError> {
-        self.inner.search(query, limit, files).await
+        self.inner.search(query, field, limit, files).await
     }
 }
 
@@ -217,14 +223,18 @@ fn killed_process_preserves_work_and_releases_ownership_at_each_boundary() {
                 .await
                 .unwrap();
             assert_eq!(vectors.inner.points.lock().unwrap().len(), 3, "{stage}");
-            for mode in [SearchMode::Keyword, SearchMode::Semantic] {
+            for mode in [
+                SearchMode::Keyword,
+                SearchMode::Semantic,
+                SearchMode::Hybrid,
+            ] {
                 let hits = service
                     .search(SearchRequest {
                         vault_path: vault.clone(),
                         query: "中文恢复".into(),
                         mode,
                         files: vec!["a.md".into()],
-                        limit: 5,
+                        limit: Some(5),
                     })
                     .await
                     .unwrap();

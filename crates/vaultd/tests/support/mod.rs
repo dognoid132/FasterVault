@@ -17,6 +17,10 @@ pub struct FakeVectors {
     pub calls: Mutex<Vec<(Vec<i64>, Vec<i64>)>>,
     pub uploads: Mutex<Vec<Vec<StoredChunk>>>,
     pub hits: Mutex<Option<Vec<(i64, f32)>>>,
+    pub title_hits: Mutex<Option<Vec<(i64, f32)>>>,
+    pub body_hits: Mutex<Option<Vec<(i64, f32)>>>,
+    pub fail_search_field: Mutex<Option<vaultd::retrieval::VectorField>>,
+    pub search_calls: Mutex<Vec<(vaultd::retrieval::VectorField, usize, Vec<PathBuf>)>>,
     pub fail_connect: AtomicBool,
     pub collection_missing: AtomicBool,
     pub fail_apply: AtomicBool,
@@ -32,7 +36,12 @@ pub struct FakeVectors {
 }
 #[async_trait]
 impl VectorStore for FakeVectors {
-    async fn ensure_ready(&self, _: &Path, allow_create: bool) -> Result<bool, QdrantError> {
+    async fn ensure_ready(
+        &self,
+        _: &Path,
+        allow_create: bool,
+        _: &str,
+    ) -> Result<bool, QdrantError> {
         if self.fail_connect.load(Ordering::SeqCst) {
             return Err(QdrantError("injected connection failure".into()));
         }
@@ -56,6 +65,7 @@ impl VectorStore for FakeVectors {
             points.get(&c.chunk_id).is_none_or(|p| {
                 p.chunk.file_path != c.chunk.file_path
                     || p.chunk.title != c.chunk.title
+                    || p.chunk.heading_path != c.chunk.heading_path
                     || p.chunk.text != c.chunk.text
             })
         }) || deleted.iter().any(|id| points.contains_key(id))
@@ -102,10 +112,27 @@ impl VectorStore for FakeVectors {
     async fn search(
         &self,
         _: &str,
+        field: vaultd::retrieval::VectorField,
         limit: usize,
         files: &[PathBuf],
     ) -> Result<Vec<(i64, f32)>, QdrantError> {
-        if self.pause_search.load(Ordering::SeqCst) {
+        self.search_calls
+            .lock()
+            .unwrap()
+            .push((field, limit, files.to_vec()));
+        if *self.fail_search_field.lock().unwrap() == Some(field) {
+            return Err(QdrantError("injected channel failure".into()));
+        }
+        let selected = match field {
+            vaultd::retrieval::VectorField::Title => &self.title_hits,
+            vaultd::retrieval::VectorField::Body => &self.body_hits,
+        };
+        if let Some(hits) = selected.lock().unwrap().clone() {
+            return Ok(hits);
+        }
+        if field == vaultd::retrieval::VectorField::Title
+            && self.pause_search.load(Ordering::SeqCst)
+        {
             self.entered.notify_one();
             self.release.notified().await;
         }

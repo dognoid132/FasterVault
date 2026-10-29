@@ -3,7 +3,7 @@
 A Rust CLI and local daemon for searching an Obsidian Vault. SQLite keeps source
 snapshots, Tantivy handles keyword search, and Qdrant Cloud Inference handles
 embedding and semantic search. V1 targets a single Vault and manual indexing;
-hybrid ranking, context, ask, and MCP are later work. No Python service is required.
+keyword, semantic and hybrid retrieval are available; context, ask and MCP remain later work. No Python service is required.
 
 ## W03: inspect Markdown source chunks
 
@@ -12,9 +12,10 @@ scope, reads UTF-8 source, and splits it at top-level Markdown headings. This
 development example runs the same library logic that later storage will use.
 It does not start the HTTP daemon or create an index.
 
-Run from the repository root:
+Run from the repository root (initialize the pinned tokenizer once):
 
 ```bash
+cargo run -p vaultd --example prepare_tokenizer
 cargo run -p vaultd --example inspect_vault -- --vault fixtures/vault
 cargo run -p vaultd --example inspect_vault -- --vault fixtures/vault --files week03/sections.md
 ```
@@ -30,7 +31,7 @@ An explicitly selected symlink is accepted only when its real Markdown target
 is inside the Vault. Invalid roots, unreadable files, invalid UTF-8 content,
 and files outside the Vault cause errors.
 
-Output is a JSON array. Each chunk contains `file_path`, `title`, `text`,
+Output is a JSON array. Each chunk contains `file_path`, `title`, `heading_path`, `text`,
 `start_byte`, `end_byte`, `start_line`, and `end_line`. Paths are canonical
 Vault-relative paths. Byte ranges are zero-based, with an exclusive end; line
 numbers are one-based and inclusive. `text` is the exact original source slice
@@ -41,9 +42,9 @@ Chunks contain the body between consecutive top-level headings. Heading markers,
 recognized opening YAML frontmatter, and blank boundary lines are omitted.
 A preamble or headingless note uses `title: null`; empty sections produce no
 chunks. Headings in code, quotes, or lists do not split those blocks.
-Long sections are not size-limited yet; heading hierarchy, tags, links,
-Watchers remain future work; current search and embedding support is described below. SQLite snapshots are available
-through the W04 example below.
+W09 now bounds long sections using the E5 tokenizer while retaining H1–H6
+ancestry in `heading_path`. Filenames provide title context for headingless notes.
+Tags, link expansion and watchers remain future work. See W09 below for budgets.
 
 Success JSON goes to stdout. Errors go to stderr with exit code 1, with no
 partial success JSON. Existing `vault status` behavior is unchanged.
@@ -77,7 +78,7 @@ paths are relative to the working directory; `--files` paths are relative to
 the Vault. Import creates missing database parent directories. List/get open
 an existing database read-only and never rescan notes or create an empty database.
 An initialized database without imports lists `[]`; missing, damaged, foreign,
-or unsupported-version databases fail explicitly. The schema version is 2;
+or unsupported-version databases fail explicitly. The schema version is 3;
 there is no automatic migration or repair.
 
 Repeat `--files` to import several selected notes; duplicate paths are deduplicated.
@@ -100,7 +101,7 @@ stored even when they contain no chunks. Notes themselves are never modified.
 
 New files start at revision 1. Unchanged content keeps file ID, chunk IDs, and
 revision. Changed content keeps file ID and increments revision. Since W07,
-chunks with identical title/body keep their IDs and receive updated positions;
+chunks with identical title/heading_path/body keep their IDs and receive updated positions;
 new or changed chunks receive new IDs. Retired IDs stop resolving and committed
 IDs are never reused for other content. Rebuilding after a future parser change is a
 separate operation: content hashes alone do not version the parsing rules.
@@ -268,7 +269,7 @@ whole-Vault query. Repeat `--files` for multiple notes; duplicates are removed.
 Index imports the full Vault when files are omitted, including deletion sync.
 A scoped index imports only selected files and preserves unselected records.
 W07 applies the resulting chunk operations to both Tantivy and Qdrant. Search accepts `--limit 1..50`
-(default 5); `--json` returns the existing SearchHit array, including original
+(omitted uses daemon `ranking.default_limit`, initially 5); `--json` returns the existing SearchHit array, including original
 text, relative path, title, byte/line positions, revision and score. Text output
 shows sources and text; no-match JSON is `[]`. Unsupported `index --rebuild`
 and `search --tag` are explicitly rejected rather than ignored.
@@ -283,7 +284,8 @@ The HTTP contract is:
 | POST /v1/search | vault_path, query, optional mode/files/limit | SearchHit array |
 
 POST bodies use a canonical absolute `vault_path` identifying the configured
-Vault and Vault-relative `files` (default `[]`); search limit defaults to 5.
+Vault and Vault-relative `files` (default `[]`). An omitted search limit uses
+daemon `ranking.default_limit` (initially 5); an explicit number overrides it.
 For example, get the canonical path from status and send:
 
 ```json
@@ -321,16 +323,17 @@ collections fail before HTTP starts when no pending update exists. Pending
 startup validates local data only and leaves network work to the next index. Diagnostics do not print keys or raw SDK errors.
 
 Enable [Cloud Inference](https://qdrant.tech/documentation/embeddings/qdrant-cloud-inference/)
-on your cluster. The fixed collection is `fastervault`, with one unnamed
-384-dimensional Cosine vector and model `intfloat/multilingual-e5-small`.
+on your cluster. Since W09 the default collection is `fastervault_v3`, with named
+`title` and `body` 384-dimensional Cosine vectors and model `intfloat/multilingual-e5-small`.
+The old `fastervault` collection is preserved; no migration or deletion is automatic.
 The daemon creates the collection and a keyword payload index for `file_path`.
 Collection metadata binds it to this Vault and model; an existing unlabelled or
 incompatible collection is rejected. Use a dedicated collection/cluster rather
 than sharing the numeric SQLite chunk IDs with another data set.
 
-Cloud receives chunk body text and query text through Rust `Document` requests.
-A Qdrant point ID is the SQLite chunk ID; the only point payload is `file_path`,
-needed for filtering. Source text, title and byte/line references always come
+Cloud receives bounded title context, body text and query text through Rust `Document`
+requests. A Qdrant point ID is the SQLite chunk ID; payload contains only `file_path`
+and `embedding_hash`, needed for filtering and input consistency checks. Source text, title and byte/line references always come
 from the pinned SQLite snapshot, never from a Cloud payload.
 
 ```bash
@@ -344,7 +347,7 @@ saved-file scopes. Multiple files mean OR, with filtering applied before Top-K.
 Unknown paths fail; deleted originals can still be searched until a full index
 removes them from the saved snapshot.
 
-`SqliteStore::import_delta` matches exact `(title, body)` pairs within each file.
+`SqliteStore::import_delta` matches exact `(title, heading_path, body)` tuples within each file.
 Repeated identical chunks match in occurrence order. Unchanged chunks retain IDs
 even after movement or line shifts; only SQLite positions/revision change. A body
 or title change retires the old ID and allocates a new one. A file rename is still
@@ -372,7 +375,7 @@ a file-wide revision change no longer invalidates an unchanged document.
 
 The current Tantivy format is **version 3**: indexed chunk IDs support deletion,
 and stored content hashes let validation check each document against SQLite.
-SQLite schema is **version 2**, including the single pending update. Old formats
+SQLite schema is **version 3**, including the single pending update. Old formats
 are rejected without migration or data deletion. Start development with a new
 data directory and an empty dedicated Cloud collection. Independent examples
 remain available for development databases; service-managed databases reject
@@ -422,14 +425,14 @@ access through these steps:
 1. Replay any saved update first, verify it, and clear its pending record.
 2. Read the current request's files and commit their snapshot plus pending work.
 3. Replay fixed-ID Qdrant deletes/upserts; require Completed for every batch.
-4. Retrieve expected point IDs/file_path payloads and confirm deleted IDs are absent.
+4. Retrieve expected point IDs, file paths, embedding fingerprints and both vector shapes; confirm deleted IDs are absent.
 5. Apply the same delta to Tantivy, or validate that CURRENT already matches after.
 6. Verify the target documents, then clear pending in a short SQLite transaction.
 
 An unchanged request validates the existing state without saving an empty task,
 embedding unchanged chunks, or creating another generation. Changes to positions,
 file metadata or empty notes still update the fingerprint. Qdrant verification
-reads IDs and payloads for all expected chunks; it does not re-embed them. Retry
+reads IDs, minimal payloads and both vectors for all expected chunks; it does not re-embed them. Retry
 can repeat Inference for an already uploaded batch and may incur extra usage.
 
 `vault status` preserves index_ready and adds index_state:
@@ -467,3 +470,155 @@ Tests use replaceable or disk-backed vector stores, including six subprocess
 interruption boundaries and real CLI/HTTP recovery. No test loads local Cloud
 credentials. The W07 live Cloud record above is historical; W08 recovery has not
 been revalidated against a real Cloud account in this change.
+
+## W09: bounded chunks, dual vectors and hybrid retrieval
+
+The Markdown module splits sections before SQLite import. SQLite, Tantivy and
+Qdrant share the same chunk identity; no vector-only subchunks exist. Default
+budgets, including `passage: ` and special tokens, are target 256, maximum 384,
+overlap at most 32 within a section, and title input 96. Oversized blocks split at
+source lines, then UTF-8 boundaries. Body text is never rewritten or silently
+truncated. Title input drops distant ancestors if necessary; SQLite retains the
+complete heading path. Empty bodies do not create chunks.
+
+Initialize the checksum-pinned E5 tokenizer before inspecting, indexing, starting
+the daemon or running tests:
+
+```bash
+cargo run -p vaultd --example prepare_tokenizer
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all -- --check
+```
+
+The initializer uses `curl` once, verifies revision
+`fd1525a9fd15316a2d503bf26ab031a61d056e98` and SHA256
+`0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39`, then
+atomically publishes the asset to the user cache. `FASTERVAULT_TOKENIZER` overrides
+its path. Otherwise it uses `$XDG_CACHE_HOME/fastervault/<revision>/tokenizer.json`
+or `$HOME/.cache/fastervault/<revision>/tokenizer.json`. The daemon verifies and
+loads it once, disables automatic truncation/padding, and never downloads it.
+The local token budget mirrors Qdrant's documented
+[automatic E5 query/passage prefixes](https://qdrant.tech/documentation/inference/cloud-inference/#automatic-query-and-passage-prefixes).
+Cloud model weights are managed by the provider; only the local tokenizer asset
+is revision-pinned here.
+
+First finish any W08 pending update with a separate W08 checkout. Then configure
+a **fresh** local `data_dir`, for example `.fastervault/w09`, before starting W09.
+SQLite schema 3, Tantivy manifest 4 and pending format 2 reject old formats.
+An index profile binds tokenizer, splitting and title-input rules in all three
+stores and the pending record. Changed index settings need a fresh directory and
+dedicated empty collection, even when source hashes are unchanged. Existing data
+is never cleared. The daemon's `collection` setting defaults to `fastervault_v3`;
+set a new collection name together with a new `data_dir` when changing chunking.
+
+```bash
+cargo run -p vaultd -- --config config/example.toml --qdrant-config config/qdrant.local.toml
+cargo run -p vault-cli -- index --vault fixtures/vault --json
+cargo run -p vault-cli -- search "CancellationToken" --mode keyword --vault fixtures/vault --json
+cargo run -p vault-cli -- search "如何停止后台异步任务？" --mode semantic --vault fixtures/vault --json
+cargo run -p vault-cli -- search "如何停止后台异步任务？" --mode hybrid --vault fixtures/vault --json
+```
+
+- `keyword` remains the default: native grammar, ordinary terms AND, title boost 2.
+- `semantic` fuses the title/body vector rankings with weighted RRF.
+- `hybrid` runs keyword, title and body candidate retrieval concurrently. Its
+  keyword branch analyzes ordinary words with OR and does not interpret DSL.
+  Use `keyword` when native query operators are needed.
+
+RRF is `sum(weight / (60 + rank))`, with ranks starting at one and weights
+keyword/body/title = 1/1/2. Each channel requests `max(20, 4 * limit)`, capped at
+200; final limit stays 1–50. File scopes apply before each candidate Top-K.
+Results deduplicate by chunk ID; fusion ties use ascending chunk ID. RRF scores
+are ranking scores, not probabilities. A failed required channel fails the whole
+request. The W08 read guard and one validated snapshot cover all channels and
+final source hydration. Snapshot fingerprint verification still scans the saved
+SQLite contents; this change does not introduce a fingerprint cache.
+
+`retrieval.rs` contains only candidate types, ranking settings and pure fusion.
+`markdown.rs` owns parsing/splitting; the Qdrant adapter owns named-vector requests
+and verification; the service coordinates stores; CLI/HTTP handle input/output.
+`ChunkingConfig` is an index setting. `RankingConfig` is query-only and changing
+it does not re-embed notes. No chunker trait, strategy registry or plugin system
+is added.
+
+### Configure chunking and retrieval
+
+The normal daemon reads optional `[chunking]` and `[ranking]` tables from its
+`--config` TOML. Individual omitted fields use the built-in defaults;
+unknown fields and invalid budgets/weights fail startup.
+Qdrant endpoint/API key remain in the separate `--qdrant-config` file.
+
+The example config explicitly sets `candidate_count = 40` and `keyword_weight = 2.0`
+as provisional W09 development-set tuning. With the same Top-5, corpus and model,
+live dev Recall@5 improved from 50.0% to 57.1% for semantic and 46.4% to 60.7% for
+hybrid, with no per-question evidence-recall regressions. Built-in defaults stay
+unchanged. The 14 answerable questions are still unreviewed; this is not a quality
+acceptance or a validated improvement on unseen questions. Copy only these two
+values into an existing daemon's `[ranking]` table to try them; restart without
+rebuilding. See `docs/w09-implementation.md` for the bounded tuning comparison.
+
+For example, add the following to a daemon config to return 8 results by default
+and retrieve 40 candidates per vector/keyword channel in semantic/hybrid search:
+
+```toml
+[ranking]
+default_limit = 8
+candidate_count = 40
+title_weight = 2.0
+```
+
+`vault search "query" --limit 3` explicitly requests 3 results; omitting `--limit`
+uses the daemon default. HTTP requests follow the same rule. The final count
+stays within 1–50. Candidate count is 1–200, raised to at least the final limit;
+omit it to keep `max(20, 4 * limit)`, capped at 200. Keyword-only searches directly
+request the final count. Native keyword grammar, search modes and scores are
+unchanged. Rust callers now pass `SearchRequest.limit` as `None` for the daemon
+default or `Some(n)` for an explicit limit; numeric JSON limits remain supported.
+
+Restart the daemon after changing configuration. Ranking changes reuse existing
+indexes. Chunking changes require a fresh `data_dir` and dedicated empty
+`collection`, followed by `index`; configuration mismatches are rejected without
+clearing or rebuilding existing data automatically. Model/tokenizer and vector
+dimensions remain fixed. No hot reload or algorithm-selection framework is added.
+
+### Private, controlled experiments
+
+Copy only authorized notes into `.fastervault-dev/w09/vault`. Keep queries,
+evidence annotations and raw results under the same ignored directory; results
+contain source text. Use a unique collection per index profile. Never point the
+tool at the original private vault or commit copies/credentials/results.
+
+The questions JSON has `review_status` and `questions`; each question has `id`,
+`split` (`dev` or `holdout`), `category`, `query`, and `evidence` entries containing
+`file`, `start_line`, `end_line`. Empty evidence denotes no answer. Line ranges
+are inclusive; evidence is scored using the union of original byte ranges, not
+chunk IDs. Recall is averaged per answerable question; no-answer candidates and
+single-evidence reciprocal rank are reported separately.
+
+```bash
+cargo run -p vaultd --example retrieval_eval -- \
+  --vault .fastervault-dev/w09/vault \
+  --data .fastervault-dev/w09/data \
+  --collection fastervault_w09_my_unique_profile \
+  --qdrant-config config/qdrant.local.toml \
+  --questions .fastervault-dev/w09/questions.json \
+  --output .fastervault-dev/w09/dev-results.json --split dev --runs 200
+```
+
+For controlled experiments, `--profile` accepts TOML tables `chunking` and
+`ranking`, corresponding to the two public config structs. Each table can be
+omitted, and individual omitted fields also use defaults. Use a new data
+path and collection for chunking changes. Reuse them with `--skip-index` when
+changing only weights or `candidate_count` (an optional 1–200 query-only override).
+`--modes semantic --runs 0` avoids unrelated runs during
+parameter selection. Title/body weights of 1/0 or 0/1 expose the individual
+channels without changing stored vectors. Freeze parameters using dev results
+before `--split holdout`; each final mode is warmed, then measured 200 times at
+concurrency 1. Results record failures as well as P50/P95; Cloud rate-limit/status
+categories are preserved without printing SDK messages or metadata.
+
+The first 9-note/24-question run is provisional until evidence is reviewed.
+Do not treat it as the final 50–100-note/60-question evaluation or claim RAG answer
+quality from retrieval candidates. See `docs/w09-implementation.md` for recorded
+checks, experiment results and remaining limits.

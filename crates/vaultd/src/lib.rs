@@ -8,8 +8,10 @@ pub mod files;
 pub mod http;
 mod markdown;
 pub mod qdrant;
+pub mod retrieval;
 pub mod search;
 pub mod service;
+pub use markdown::{ChunkingConfig, TOKENIZER_REVISION, TOKENIZER_SHA256, tokenizer_path};
 pub mod storage;
 
 use files::{SourceDocument, VaultFiles};
@@ -38,12 +40,20 @@ fn prepare_documents(
     vault: &VaultFiles,
     requested: &[PathBuf],
 ) -> io::Result<Vec<PreparedDocument>> {
+    prepare_documents_with_config(vault, requested, &ChunkingConfig::default())
+}
+
+fn prepare_documents_with_config(
+    vault: &VaultFiles,
+    requested: &[PathBuf],
+    config: &ChunkingConfig,
+) -> io::Result<Vec<PreparedDocument>> {
     vault
         .select(requested)?
         .into_iter()
         .map(|path| {
             let source = vault.read(&path)?;
-            let chunks = markdown::chunk_document(&source);
+            let chunks = markdown::chunk_document(&source, config)?;
             Ok(PreparedDocument { source, chunks })
         })
         .collect()
