@@ -88,8 +88,27 @@ fn print_output(output: &str) -> Result<(), String> {
         .map_err(|error| format!("cannot write output: {error}"))
 }
 
-pub(crate) fn handle_context(_common: &CommonArgs, _args: ContextArgs) -> Result<(), String> {
-    Err("context 功能尚未实现".to_string())
+pub(crate) async fn handle_context(common: &CommonArgs, args: ContextArgs) -> Result<(), String> {
+    check_server(args.server)?;
+    let request = vault_core::ContextRequest {
+        vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
+        files: common.files.clone(),
+        query: args.query,
+        mode: args.mode.into(),
+        limit: args.limit.map(usize::from),
+        max_chars: args.max_chars.map(|n| n.get()),
+    };
+    let response = DaemonClient::new(args.server)
+        .map_err(|error| error.to_string())?
+        .context(&request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&response).map_err(|error| error.to_string())?
+    } else {
+        response.context
+    };
+    print_output(&output)
 }
 
 pub(crate) fn handle_ask(_common: &CommonArgs, _args: AskArgs) -> Result<(), String> {

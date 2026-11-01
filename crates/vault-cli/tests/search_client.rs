@@ -133,25 +133,116 @@ fn index_waits_longer_than_status_and_sends_canonical_vault_relative_files() {
 }
 
 #[test]
-fn search_preserves_two_second_timeout() {
+fn keyword_search_and_context_preserve_two_second_timeout() {
+    for command in ["search", "context"] {
+        let f = Fixture::new();
+        let (address, worker) = server(
+            if command == "search" {
+                "/v1/search"
+            } else {
+                "/v1/context"
+            },
+            "200 OK",
+            if command == "search" {
+                json!([])
+            } else {
+                json!({"context":""})
+            },
+            Duration::from_millis(2200),
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_vault"))
+            .args([
+                command, "alpha", "--mode", "keyword", "--json", "--server", &address,
+            ])
+            .current_dir(&f.0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("did not respond within 2 seconds")
+        );
+        let request = worker.join().unwrap();
+        assert_eq!(request["query"], "alpha");
+        assert!(request.get("limit").is_none());
+    }
+}
+
+#[test]
+fn context_client_defaults_to_hybrid_and_prints_the_response_text_or_json() {
+    let f = Fixture::new();
+    let response = json!({"context":"[1] note.md:1-1\n\nalpha 中文"});
+    for as_json in [false, true] {
+        let (address, worker) = server("/v1/context", "200 OK", response.clone(), Duration::ZERO);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vault"));
+        command.args([
+            "context", "alpha", "--server", &address, "--files", "note.md",
+        ]);
+        if as_json {
+            command.arg("--json");
+        }
+        let output = command.current_dir(&f.0).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if as_json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                response
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("{}\n", response["context"].as_str().unwrap())
+            );
+        }
+        let request = worker.join().unwrap();
+        assert_eq!(request["mode"], "hybrid");
+        assert_eq!(request["files"], json!(["note.md"]));
+        assert!(request.get("limit").is_none());
+        assert!(request.get("max_chars").is_none());
+    }
+}
+
+#[test]
+fn context_hybrid_allows_cloud_latency_and_sends_explicit_limits() {
     let f = Fixture::new();
     let (address, worker) = server(
-        "/v1/search",
+        "/v1/context",
         "200 OK",
-        json!([]),
+        json!({"context":""}),
         Duration::from_millis(2200),
     );
     let output = Command::new(env!("CARGO_BIN_EXE_vault"))
-        .args(["search", "alpha", "--json", "--server", &address])
+        .args([
+            "context",
+            "alpha",
+            "--limit",
+            "3",
+            "--max-chars",
+            "8000",
+            "--json",
+            "--server",
+            &address,
+        ])
         .current_dir(&f.0)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("did not respond within 2 seconds"));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"context":""})
+    );
     let request = worker.join().unwrap();
-    assert_eq!(request["query"], "alpha");
-    assert!(request.get("limit").is_none());
+    assert_eq!(request["mode"], "hybrid");
+    assert_eq!(request["limit"], 3);
+    assert_eq!(request["max_chars"], 8000);
 }
 
 #[test]

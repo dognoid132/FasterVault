@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use std::net::SocketAddr;
+use std::{net::SocketAddr, num::NonZeroUsize};
 
 #[derive(Subcommand)]
 pub enum Commands {
@@ -44,6 +44,24 @@ pub struct SearchArgs {
 #[derive(Args, Debug)]
 pub struct ContextArgs {
     pub query: String,
+
+    /// Retrieval method; hybrid is the default for context.
+    #[arg(long, value_enum, default_value_t = RetrievalMode::Hybrid)]
+    pub mode: RetrievalMode,
+
+    #[arg(long, default_value = "127.0.0.1:7878", value_name = "IP:PORT")]
+    pub server: SocketAddr,
+
+    /// Maximum evidence pieces (1–50); omitted uses the daemon default.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=50))]
+    pub limit: Option<u8>,
+
+    /// Maximum characters, including source labels (daemon default: 8000).
+    #[arg(long)]
+    pub max_chars: Option<NonZeroUsize>,
+
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]

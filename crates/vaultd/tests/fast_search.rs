@@ -344,6 +344,81 @@ fn corrupt_database_prevents_listening() {
 }
 
 #[test]
+fn real_cli_context_uses_deleted_snapshot_sources_and_preserves_text_and_json() {
+    let f = Fixture::new();
+    let folder = f.vault.join("nested");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("note.md"), "# Rust\n\nalpha 中文\n").unwrap();
+    fs::write(f.vault.join("other.md"), "alpha OUTSIDE SCOPE").unwrap();
+    let mut daemon = Daemon::start(&f, "healthy");
+    let address = daemon.address();
+    json(f.cli(&address, &["index", "--json"], &[]));
+    fs::write(folder.join("note.md"), "beta edited on disk").unwrap();
+    fs::remove_file(folder.join("note.md")).unwrap();
+    fs::remove_dir(folder).unwrap();
+    let scope = ["--files", "nested/note.md"];
+    let mut expected = String::new();
+    for mode in ["keyword", "semantic", "hybrid"] {
+        let response = json(f.cli(
+            &address,
+            &[
+                "context",
+                "alpha",
+                "--mode",
+                mode,
+                "--limit",
+                "1",
+                "--max-chars",
+                "8000",
+                "--json",
+            ],
+            &scope,
+        ));
+        assert_eq!(response.as_object().unwrap().len(), 1);
+        let text = response["context"].as_str().unwrap();
+        assert_eq!(text, "[1] nested/note.md:3-3\n\nalpha 中文\n");
+        expected = text.into();
+    }
+    f.vectors.search_calls.lock().unwrap().clear();
+    let text = f.cli(&address, &["context", "alpha", "--limit", "1"], &scope);
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(text.stdout).unwrap(),
+        format!("{expected}\n")
+    );
+    assert_eq!(f.vectors.search_calls.lock().unwrap().len(), 2);
+    for args in [
+        vec!["context", "alpha", "--max-chars", "1", "--json"],
+        vec!["context", "zzzznomatch", "--mode", "keyword", "--json"],
+    ] {
+        assert_eq!(
+            json(f.cli(&address, &args, &scope)),
+            serde_json::json!({"context":""})
+        );
+    }
+    for args in [
+        vec!["context", "alpha", "--max-chars", "0"],
+        vec!["context", "alpha", "--max-chars", "-1"],
+        vec!["context", "alpha", "--max-chars", "abc"],
+        vec!["context", "alpha", "--limit", "0"],
+        vec!["context", "alpha", "--limit", "51"],
+    ] {
+        let output = f.cli("127.0.0.1:1", &args, &[]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("cannot connect"));
+    }
+    failed(
+        f.cli("127.0.0.1:1", &["context", "alpha", "--json"], &scope),
+        "cannot connect to vaultd",
+    );
+}
+
+#[test]
 fn real_cli_reports_pending_after_restart_and_repairs_without_mixing_statistics() {
     use std::sync::atomic::Ordering::SeqCst;
     let f = Fixture::new();
@@ -362,6 +437,10 @@ fn real_cli_reports_pending_after_restart_and_repairs_without_mixing_statistics(
     assert_eq!(status["index_ready"], false);
     failed(
         f.cli(&address, &["search", "alpha", "--json"], &[]),
+        "run index again to repair",
+    );
+    failed(
+        f.cli(&address, &["context", "alpha", "--json"], &[]),
         "run index again to repair",
     );
     daemon.stop();

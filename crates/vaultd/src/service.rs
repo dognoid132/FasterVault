@@ -1,5 +1,6 @@
 use crate::{
     ChunkingConfig,
+    context::{self, ContextError},
     files::resolve_path,
     qdrant::{QdrantError, VectorStore},
     retrieval::{RankingConfig, VectorField},
@@ -15,8 +16,8 @@ use std::{
 };
 use tokio::sync::{RwLock, Semaphore};
 use vault_core::{
-    ErrorCode, IndexRequest, IndexResponse, IndexState, SearchHit, SearchMode, SearchRequest,
-    ServiceStatus,
+    ContextRequest, ContextResponse, ErrorCode, IndexRequest, IndexResponse, IndexState, SearchHit,
+    SearchMode, SearchRequest, ServiceStatus,
 };
 
 type Result<T> = std::result::Result<T, ServiceError>;
@@ -47,6 +48,7 @@ pub enum ServiceError {
     Rebuild(SearchError),
     Search(SearchError),
     Vector(QdrantError),
+    Context(ContextError),
     Task(tokio::task::JoinError),
 }
 
@@ -106,6 +108,7 @@ impl fmt::Display for ServiceError {
                 "vector index: {error}; if an update was saved, run index again to repair it"
             ),
             Self::Task(error) => write!(f, "blocking operation failed: {error}"),
+            Self::Context(error) => write!(f, "cannot assemble context: {error}"),
         }
     }
 }
@@ -118,6 +121,7 @@ impl Error for ServiceError {
             Self::Rebuild(error) | Self::Search(error) => Some(error),
             Self::Vector(error) => Some(error),
             Self::Task(error) => Some(error),
+            Self::Context(error) => Some(error),
             _ => None,
         }
     }
@@ -415,6 +419,25 @@ impl VaultService {
         .map_err(ServiceError::Task)?
     }
 
+    pub async fn context(&self, request: ContextRequest) -> Result<ContextResponse> {
+        let limit = request.limit.unwrap_or(self.ranking.default_limit);
+        let max_chars = request.max_chars.unwrap_or(8_000);
+        context::validate_limits(limit, max_chars)
+            .map_err(|error| ServiceError::InvalidRequest(error.to_string()))?;
+        let hits = self
+            .search(SearchRequest {
+                vault_path: request.vault_path,
+                query: request.query,
+                mode: request.mode,
+                files: request.files,
+                limit: Some((4 * limit).clamp(20, 50)),
+            })
+            .await?;
+        // Search already owns all source text from one validated snapshot.
+        let context = context::assemble(&hits, limit, max_chars).map_err(ServiceError::Context)?;
+        Ok(ContextResponse { context })
+    }
+
     pub async fn status(&self) -> Result<ServiceStatus> {
         // Health and status stay responsive during an update instead of waiting for its writer.
         if self.updating() {
@@ -571,6 +594,18 @@ mod tests {
             ErrorCode::IndexBusy
         );
         assert!(!service.status().await.unwrap().index_ready);
+        let context = ContextRequest {
+            vault_path: service.vault.clone(),
+            query: "alpha".into(),
+            files: vec![],
+            mode: SearchMode::Hybrid,
+            limit: None,
+            max_chars: None,
+        };
+        assert_eq!(
+            service.context(context).await.unwrap_err().code(),
+            ErrorCode::IndexBusy
+        );
         release_tx.send(()).unwrap();
         let completed = service.update.acquire().await.unwrap();
         drop(completed);

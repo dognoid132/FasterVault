@@ -123,6 +123,31 @@ pub enum SearchMode {
     Hybrid,
 }
 
+/// Assemble source evidence from one search over the saved snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRequest {
+    pub vault_path: std::path::PathBuf,
+    pub query: String,
+    #[serde(default = "context_mode")]
+    pub mode: SearchMode,
+    #[serde(default)]
+    pub files: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+}
+
+fn context_mode() -> SearchMode {
+    SearchMode::Hybrid
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextResponse {
+    pub context: String,
+}
+
 /// SQLite, vector updates and keyword publication must all succeed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {

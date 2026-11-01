@@ -2,11 +2,20 @@ use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
 use serde::de::DeserializeOwned;
 use std::{error::Error, fmt, net::SocketAddr, time::Duration};
 use vault_core::{
-    ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchMode, SearchRequest, ServiceStatus,
+    ContextRequest, ContextResponse, ErrorResponse, IndexRequest, IndexResponse, SearchHit,
+    SearchMode, SearchRequest, ServiceStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn retrieval_timeout(mode: SearchMode) -> Duration {
+    if mode == SearchMode::Keyword {
+        REQUEST_TIMEOUT
+    } else {
+        Duration::from_secs(35)
+    }
+}
 
 pub(crate) struct DaemonClient {
     http: Client,
@@ -146,11 +155,21 @@ impl DaemonClient {
                 .post(format!("{}/v1/search", self.base_url))
                 .json(request),
             "search",
-            if request.mode != SearchMode::Keyword {
-                Duration::from_secs(35)
-            } else {
-                REQUEST_TIMEOUT
-            },
+            retrieval_timeout(request.mode),
+        )
+        .await
+    }
+
+    pub(crate) async fn context(
+        &self,
+        request: &ContextRequest,
+    ) -> Result<ContextResponse, ClientError> {
+        self.send(
+            self.http
+                .post(format!("{}/v1/context", self.base_url))
+                .json(request),
+            "context",
+            retrieval_timeout(request.mode),
         )
         .await
     }
