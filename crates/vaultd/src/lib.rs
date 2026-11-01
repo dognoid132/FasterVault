@@ -4,6 +4,7 @@ extern crate self as vaultd;
 #[path = "../tests/support/mod.rs"]
 mod test_support;
 
+pub mod context;
 pub mod files;
 pub mod http;
 mod markdown;

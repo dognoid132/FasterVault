@@ -8,7 +8,8 @@ use axum::{
 };
 use serde::Serialize;
 use vault_core::{
-    ErrorCode, ErrorResponse, IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus,
+    ContextRequest, ContextResponse, ErrorCode, ErrorResponse, IndexRequest, IndexResponse,
+    SearchHit, SearchRequest, ServiceStatus,
 };
 
 #[derive(Debug, Serialize)]
@@ -22,6 +23,7 @@ pub fn build_router(service: VaultService) -> Router {
         .route("/v1/status", get(service_status))
         .route("/v1/index", post(index))
         .route("/v1/search", post(search))
+        .route("/v1/context", post(context))
         .with_state(service)
 }
 
@@ -49,6 +51,14 @@ async fn search(
 ) -> Result<Json<Vec<SearchHit>>, HttpError> {
     let Json(request) = request.map_err(|error| HttpError::bad_request(error.body_text()))?;
     Ok(Json(service.search(request).await?))
+}
+
+async fn context(
+    State(service): State<VaultService>,
+    request: Result<Json<ContextRequest>, JsonRejection>,
+) -> Result<Json<ContextResponse>, HttpError> {
+    let Json(request) = request.map_err(|error| HttpError::bad_request(error.body_text()))?;
+    Ok(Json(service.context(request).await?))
 }
 
 struct HttpError(ErrorResponse);
@@ -201,6 +211,162 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_defaults_scope_limits_and_deleted_sources_use_the_saved_snapshot() {
+        use crate::{ChunkingConfig, retrieval::RankingConfig, service::VaultService};
+        let f = Fixture::new();
+        for name in ["a", "b", "c"] {
+            std::fs::write(
+                f.0.join(format!("vault/{name}.md")),
+                format!("alpha evidence {name}"),
+            )
+            .unwrap();
+        }
+        let vectors = Arc::new(FakeVectors::default());
+        let service = VaultService::open_with_options(
+            &f.0.join("vault"),
+            &f.0.join("data"),
+            vectors.clone(),
+            ChunkingConfig::default(),
+            RankingConfig {
+                default_limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let vault = service.status().await.unwrap().vault_path;
+        let app = build_router(service);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/v1/index",
+                serde_json::json!({"vault_path":vault})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (status, response) = call(
+            &app,
+            "POST",
+            "/v1/context",
+            serde_json::json!({"vault_path":vault,"query":"alpha","files":["a.md","b.md","c.md"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response.as_object().unwrap().len(), 1);
+        assert_eq!(
+            response["context"]
+                .as_str()
+                .unwrap()
+                .matches(".md:")
+                .count(),
+            2
+        );
+        {
+            let calls = vectors.search_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, limit, files)| *limit == 80 && files.len() == 3)
+            );
+        }
+        std::fs::write(f.0.join("vault/a.md"), "beta changed on disk").unwrap();
+        std::fs::remove_file(f.0.join("vault/b.md")).unwrap();
+        for (name, mode) in [("a", "keyword"), ("b", "semantic"), ("b", "hybrid")] {
+            let (status, response) = call(&app, "POST", "/v1/context",
+                serde_json::json!({"vault_path":vault,"query":"alpha","mode":mode,"files":[format!("{name}.md")],"limit":1})).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(
+                response["context"],
+                format!("[1] {name}.md:1-1\n\nalpha evidence {name}")
+            );
+        }
+        for body in [
+            serde_json::json!({"vault_path":vault,"query":"alpha","max_chars":1}),
+            serde_json::json!({"vault_path":vault,"query":"zzzznomatch","mode":"keyword"}),
+        ] {
+            let (status, response) = call(&app, "POST", "/v1/context", body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response, serde_json::json!({"context":""}));
+        }
+        for body in [
+            serde_json::json!({"vault_path":vault,"query":""}),
+            serde_json::json!({"vault_path":vault,"query":"alpha","limit":0}),
+            serde_json::json!({"vault_path":vault,"query":"alpha","limit":51}),
+            serde_json::json!({"vault_path":vault,"query":"alpha","max_chars":0}),
+            serde_json::json!({"vault_path":vault,"query":"alpha","max_chars":-1}),
+            serde_json::json!({"vault_path":vault,"query":"alpha","mode":"unknown"}),
+            serde_json::json!({"vault_path":vault,"query":"alpha","files":["../outside.md"]}),
+        ] {
+            let (status, response) = call(&app, "POST", "/v1/context", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            assert_eq!(response["code"], "invalid_request");
+            assert!(response.get("context").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn context_searches_once_and_uses_later_candidates_without_hiding_channel_failures() {
+        let f = Fixture::new();
+        for i in 0..5 {
+            std::fs::write(
+                f.0.join(format!("vault/long{i}.md")),
+                format!("alpha {}", "x ".repeat(150)),
+            )
+            .unwrap();
+        }
+        std::fs::write(f.0.join("vault/small.md"), "alpha ok").unwrap();
+        let vectors = Arc::new(FakeVectors::default());
+        let service = crate::service::VaultService::open(
+            &f.0.join("vault"),
+            &f.0.join("data"),
+            vectors.clone(),
+        )
+        .await
+        .unwrap();
+        let vault = service.status().await.unwrap().vault_path;
+        let app = build_router(service);
+        call(
+            &app,
+            "POST",
+            "/v1/index",
+            serde_json::json!({"vault_path":vault}),
+        )
+        .await;
+        for (limit, expected_pool) in [(1, 80), (50, 200)] {
+            vectors.search_calls.lock().unwrap().clear();
+            let (status, response) = call(&app, "POST", "/v1/context",
+                serde_json::json!({"vault_path":vault,"query":"alpha","mode":"semantic","limit":limit,"max_chars":80})).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["context"], "[1] small.md:1-1\n\nalpha ok");
+            let calls = vectors.search_calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|(_, n, _)| *n == expected_pool));
+        }
+        for field in [
+            crate::retrieval::VectorField::Title,
+            crate::retrieval::VectorField::Body,
+        ] {
+            *vectors.fail_search_field.lock().unwrap() = Some(field);
+            for mode in ["semantic", "hybrid"] {
+                let (status, response) = call(
+                    &app,
+                    "POST",
+                    "/v1/context",
+                    serde_json::json!({"vault_path":vault,"query":"alpha","mode":mode}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(response["code"], "internal");
+                assert!(response.get("context").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn configured_chunking_and_limits_apply_and_ranking_changes_reuse_the_index() {
         use crate::{ChunkingConfig, retrieval::RankingConfig, service::VaultService};
         let f = Fixture::new();
@@ -306,6 +472,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(error["code"], "index_missing");
+        let (status, error) = call(
+            &app,
+            "POST",
+            "/v1/context",
+            serde_json::json!({"vault_path":vault,"query":"alpha"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "index_missing");
         let (status, response) = call(
             &app,
             "POST",
@@ -355,6 +530,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(error["code"], "index_stale");
+        let (status, error) = call(
+            &app,
+            "POST",
+            "/v1/context",
+            serde_json::json!({"vault_path":vault,"query":"alpha"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "index_stale");
         let (_, status) = call(&app, "GET", "/v1/status", Value::Null).await;
         assert_eq!(status["index_ready"], false);
     }
@@ -387,11 +571,17 @@ mod tests {
             .0,
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        for mode in ["keyword", "semantic"] {
+        for (route, mode) in [
+            ("/v1/search", "keyword"),
+            ("/v1/search", "semantic"),
+            ("/v1/context", "keyword"),
+            ("/v1/context", "semantic"),
+            ("/v1/context", "hybrid"),
+        ] {
             let (status, error) = call(
                 &app,
                 "POST",
-                "/v1/search",
+                route,
                 serde_json::json!({"vault_path":vault,"query":"alpha","mode":mode}),
             )
             .await;

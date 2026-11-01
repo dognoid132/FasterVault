@@ -3,7 +3,7 @@
 A Rust CLI and local daemon for searching an Obsidian Vault. SQLite keeps source
 snapshots, Tantivy handles keyword search, and Qdrant Cloud Inference handles
 embedding and semantic search. V1 targets a single Vault and manual indexing;
-keyword, semantic and hybrid retrieval are available; context, ask and MCP remain later work. No Python service is required.
+keyword, semantic and hybrid retrieval and source Context are available; ask and MCP remain later work. No Python service is required.
 
 ## W03: inspect Markdown source chunks
 
@@ -282,6 +282,7 @@ The HTTP contract is:
 | GET /v1/status | none | ServiceStatus with index_ready and index_state |
 | POST /v1/index | vault_path, optional files | `{ "import": ImportSummary, "chunks": ChunkChangeSummary, "rebuild": RebuildSummary }` |
 | POST /v1/search | vault_path, query, optional mode/files/limit | SearchHit array |
+| POST /v1/context | vault_path, query, optional mode/files/limit/max_chars | `{ "context": "source evidence" }` |
 
 POST bodies use a canonical absolute `vault_path` identifying the configured
 Vault and Vault-relative `files` (default `[]`). An omitted search limit uses
@@ -622,3 +623,62 @@ The first 9-note/24-question run is provisional until evidence is reviewed.
 Do not treat it as the final 50–100-note/60-question evaluation or claim RAG answer
 quality from retrieval candidates. See `docs/w09-implementation.md` for recorded
 checks, experiment results and remaining limits.
+
+## W10: assemble source Context
+
+Context retrieves source evidence for later use by an LLM; it does not generate
+an answer. Start the configured daemon and index the Vault as above, then run:
+
+```bash
+cargo run -p vault-cli -- context "如何取消后台异步任务？" --vault fixtures/vault
+cargo run -p vault-cli -- context "CancellationToken" --vault fixtures/vault --mode keyword --limit 5 --max-chars 8000 --json
+cargo run -p vault-cli -- --files week03/sections.md context "任务取消" --vault fixtures/vault --mode hybrid
+```
+
+Context defaults to `hybrid`; `search` still defaults to `keyword`. `--mode`
+accepts keyword/semantic/hybrid. `--server` uses the same loopback-only address
+rules. `--limit` is the final maximum number of evidence pieces, 1–50; omitted
+uses `ranking.default_limit`. `--max-chars` must be positive and defaults to 8000.
+
+The HTTP equivalent is `POST /v1/context`:
+
+```json
+{"vault_path":"/absolute/path/to/vault","query":"任务取消","files":["week03/sections.md"],"mode":"hybrid","limit":5,"max_chars":8000}
+```
+
+The response and CLI `--json` contain only `{"context":"..."}`. CLI text mode
+prints that string with one trailing output newline. Each evidence piece has a
+source label followed by its unchanged text:
+
+```text
+[1] week03/sections.md:11-16
+
+Original source text…
+```
+
+For K final pieces, one existing search retrieves M=`min(50, max(20, 4 * K))`
+owned hits from one validated snapshot. M is separate from each retrieval
+channel's `candidate_count`. Assembly does not read files, reopen SQLite, load a
+tokenizer, issue another search or change the requested file scope.
+
+Candidates are considered in rank order until K pieces are accepted or the pool
+is exhausted. The same chunk is not repeated. Consistent, overlapping intervals
+from the same file/version merge once, retaining the earliest member's priority;
+contained text is not duplicated. Adjacent intervals, gaps and identical text
+from different files stay separate. A later bridge may merge multiple pieces.
+Conflicting source data is an error, never silently selected or mixed.
+
+The budget counts the complete returned string with `chars().count()`, including
+labels and separators. If a whole candidate or proposed merge does not fit, keep
+accepted evidence and try the next candidate. Retrieved chunks are not truncated.
+This is a character cap, not an exact token allowance for an eventual LLM.
+
+No matches or no complete evidence fitting the cap returns `{"context":""}`.
+An empty string makes no assertion that the Vault lacks an answer. Invalid
+inputs, unavailable service, missing/stale indexes, pending updates, busy indexing
+and required-channel failures retain existing errors. Deleted or edited notes
+still use the saved snapshot until index runs again.
+
+W10 functional checks use replacement vectors and the real CLI/router/stores.
+Manual evidence review, recall tuning and the live Cloud Context performance
+baseline remain follow-up work. See `docs/w10-implementation.md`.
