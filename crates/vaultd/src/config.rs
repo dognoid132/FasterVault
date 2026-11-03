@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use vaultd::{ChunkingConfig, qdrant::COLLECTION, retrieval::RankingConfig};
+use vaultd::{ChunkingConfig, llm::LlmConfig, qdrant::COLLECTION, retrieval::RankingConfig};
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +20,8 @@ pub struct DaemonConfig {
     pub chunking: ChunkingConfig,
     #[serde(default)]
     pub ranking: RankingConfig,
+    #[serde(default)]
+    pub llm: Option<LlmConfig>,
 }
 
 fn default_collection() -> String {
@@ -49,6 +51,10 @@ impl Error for ConfigError {}
 
 impl DaemonConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(llm) = &self.llm {
+            llm.validate()
+                .map_err(|error| ConfigError::new(error.to_string()))?;
+        }
         self.chunking
             .validate()
             .map_err(|error| ConfigError::new(error.to_string()))?;
@@ -73,9 +79,18 @@ pub fn load_config(path: &Path) -> Result<DaemonConfig, ConfigError> {
         ConfigError::new(format!("cannot read config '{}': {error}", path.display()))
     })?;
 
-    let mut config: DaemonConfig = toml::from_str(&text).map_err(|error| {
+    let mut config: DaemonConfig = toml::from_str(&text).map_err(|error: toml::de::Error| {
+        let line = error
+            .span()
+            .map(|span| {
+                1 + text.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+            })
+            .unwrap_or(1);
         ConfigError::new(format!(
-            "cannot parse TOML config '{}': {error}",
+            "cannot parse TOML config '{}' at line {line}: check field names and value types",
             path.display()
         ))
     })?;
@@ -120,6 +135,7 @@ mod tests {
                 collection: super::default_collection(),
                 chunking: Default::default(),
                 ranking: Default::default(),
+                llm: None,
             };
             assert!(
                 config
@@ -141,6 +157,7 @@ mod tests {
                 collection: super::default_collection(),
                 chunking: Default::default(),
                 ranking: Default::default(),
+                llm: None,
             };
             config.validate().unwrap();
         }
@@ -170,6 +187,30 @@ mod tests {
         assert_eq!(config.chunking, vaultd::ChunkingConfig::default());
         assert_eq!(config.ranking, vaultd::retrieval::RankingConfig::default());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn llm_credentials_stay_redacted_in_debug_and_malformed_configuration_errors() {
+        let root = temporary_directory("llm-config");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("vaultd.toml");
+        let base = format!("vault_path = {root:?}\nlisten_addr = \"127.0.0.1:0\"\n");
+        let llm = "[llm]\nprovider = \"deepseek\"\nbase_url = \"https://api.deepseek.com\"\nmodel = \"deepseek-flash\"\napi_key = \"SENTINEL_SECRET\"\ntimeout_secs = 60\nmax_output_tokens = 1024\n";
+        fs::write(&path, format!("{base}{llm}")).unwrap();
+        let config = load_config(&path).unwrap();
+        assert!(!format!("{config:?}").contains("SENTINEL_SECRET"));
+        for invalid in [
+            llm.replace("\"SENTINEL_SECRET\"", "SENTINEL_SECRET"),
+            llm.replace("timeout_secs = 60", "timeout_secs = \"SENTINEL_SECRET\""),
+            llm.replace("provider = \"deepseek\"", "provider = \"SENTINEL_SECRET\""),
+            llm.replace("api_key = \"SENTINEL_SECRET\"", "api_key = \"\""),
+            llm.replace("api_key =", "SENTINEL_SECRET ="),
+        ] {
+            fs::write(&path, format!("{base}{invalid}")).unwrap();
+            let error = load_config(&path).unwrap_err();
+            assert!(!format!("{error:?} {error}").contains("SENTINEL_SECRET"));
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -210,9 +251,12 @@ rrf_k = 30
         let path = root.join("vaultd.toml");
         let base = format!("vault_path = {root:?}\nlisten_addr = \"127.0.0.1:0\"\n");
         for (settings, expected) in [
-            ("collectoin = \"typo\"", "collectoin"),
-            ("[chunking]\nmax_token = 256", "max_token"),
-            ("[ranking]\ncandidate_counts = 40", "candidate_counts"),
+            ("collectoin = \"typo\"", "cannot parse TOML config"),
+            ("[chunking]\nmax_token = 256", "cannot parse TOML config"),
+            (
+                "[ranking]\ncandidate_counts = 40",
+                "cannot parse TOML config",
+            ),
             ("[chunking]\nmax_tokens = 128", "chunking token budgets"),
             ("[chunking]\nmax_tokens = 513", "chunking token budgets"),
             ("[ranking]\ndefault_limit = 0", "retrieval limit"),
@@ -237,6 +281,7 @@ rrf_k = 30
             collection: super::default_collection(),
             chunking: Default::default(),
             ranking: Default::default(),
+            llm: None,
         };
 
         let error = config.validate().unwrap_err();
@@ -258,7 +303,7 @@ rrf_k = 30
         let error = load_config(&config_path).unwrap_err();
 
         assert!(error.to_string().contains("cannot parse TOML config"));
-        assert!(error.to_string().contains("listen_addr"));
+        assert!(error.to_string().contains("line 2"));
         fs::remove_dir_all(root).unwrap();
     }
 }

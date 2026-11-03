@@ -11,6 +11,41 @@ use std::{
 use vault_core::StoredChunk;
 use vaultd::qdrant::{QdrantError, VectorStore};
 
+pub struct FakeLanguageModel {
+    pub calls: Mutex<Vec<(String, String)>>,
+    pub result: Mutex<Result<String, vaultd::llm::LlmError>>,
+    pub pause: AtomicBool,
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+impl Default for FakeLanguageModel {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            result: Mutex::new(Ok("公开回答。[1]".into())),
+            pause: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl vaultd::llm::LanguageModel for FakeLanguageModel {
+    async fn generate(&self, system: &str, user: &str) -> Result<String, vaultd::llm::LlmError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((system.into(), user.into()));
+        if self.pause.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.result.lock().unwrap().clone()
+    }
+}
+
 #[derive(Default)]
 pub struct FakeVectors {
     pub points: Mutex<BTreeMap<i64, StoredChunk>>,

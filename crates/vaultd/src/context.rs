@@ -34,6 +34,20 @@ pub fn assemble(
     limit: usize,
     max_chars: usize,
 ) -> Result<String, ContextError> {
+    Ok(assemble_with_sources(hits, limit, max_chars)?.text)
+}
+
+/// Request-local source labels, produced from the final pieces, never parsed from text.
+pub(crate) struct PreparedContext {
+    pub text: String,
+    pub sources: Vec<String>,
+}
+
+pub(crate) fn assemble_with_sources(
+    hits: &[SearchHit],
+    limit: usize,
+    max_chars: usize,
+) -> Result<PreparedContext, ContextError> {
     validate_limits(limit, max_chars)?;
     let mut seen = BTreeMap::<i64, &StoredChunk>::new();
     let mut selected = Vec::<Piece>::new();
@@ -110,22 +124,27 @@ pub fn assemble(
         );
         used = next_used;
     }
-    Ok(selected
+    let text = selected
         .iter()
         .enumerate()
         .map(|(i, piece)| format_piece(&piece.chunk, i + 1))
         .collect::<Vec<_>>()
-        .join("\n\n"))
+        .join("\n\n");
+    let sources = selected.iter().map(|p| source_label(&p.chunk)).collect();
+    Ok(PreparedContext { text, sources })
+}
+
+fn source_label(chunk: &NoteChunk) -> String {
+    format!(
+        "{}:{}-{}",
+        chunk.file_path.display(),
+        chunk.start_line,
+        chunk.end_line
+    )
 }
 
 fn format_piece(chunk: &NoteChunk, number: usize) -> String {
-    format!(
-        "[{number}] {}:{}-{}\n\n{}",
-        chunk.file_path.display(),
-        chunk.start_line,
-        chunk.end_line,
-        chunk.text
-    )
+    format!("[{number}] {}\n\n{}", source_label(chunk), chunk.text)
 }
 
 fn merge(a: &NoteChunk, b: &NoteChunk) -> Result<NoteChunk, ContextError> {
@@ -160,4 +179,47 @@ fn merge(a: &NoteChunk, b: &NoteChunk) -> Result<NoteChunk, ContextError> {
         result.end_line = right.end_line;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_table_tracks_final_merges_numbering_and_budget_selection() {
+        let source = "abc\ndef\nghij";
+        let hit = |id, path: &str, start, end| SearchHit {
+            score: 1.0,
+            stored: StoredChunk {
+                chunk_id: id,
+                file_id: if path == "a.md" { 1 } else { 2 },
+                revision: 1,
+                chunk: NoteChunk {
+                    file_path: path.into(),
+                    title: None,
+                    heading_path: vec![],
+                    text: source[start..end].into(),
+                    start_byte: start,
+                    end_byte: end,
+                    start_line: 1 + source[..start].bytes().filter(|&b| b == b'\n').count(),
+                    end_line: 1 + source[..end - 1].bytes().filter(|&b| b == b'\n').count(),
+                },
+            },
+        };
+        let hits = [
+            hit(1, "a.md", 0, 4),
+            hit(2, "b.md", 0, 2),
+            hit(3, "a.md", 8, 12),
+            hit(4, "a.md", 3, 9),
+        ];
+        let prepared = assemble_with_sources(&hits, 5, 8000).unwrap();
+        assert_eq!(prepared.sources, ["a.md:1-3", "b.md:1-1"]);
+        assert_eq!(
+            prepared.text,
+            "[1] a.md:1-3\n\nabc\ndef\nghij\n\n[2] b.md:1-1\n\nab"
+        );
+        let empty = assemble_with_sources(&hits, 5, 1).unwrap();
+        assert!(empty.text.is_empty());
+        assert!(empty.sources.is_empty());
+    }
 }

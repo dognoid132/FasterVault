@@ -8,8 +8,8 @@ use axum::{
 };
 use serde::Serialize;
 use vault_core::{
-    ContextRequest, ContextResponse, ErrorCode, ErrorResponse, IndexRequest, IndexResponse,
-    SearchHit, SearchRequest, ServiceStatus,
+    AskRequest, AskResponse, ContextRequest, ContextResponse, ErrorCode, ErrorResponse,
+    IndexRequest, IndexResponse, SearchHit, SearchRequest, ServiceStatus,
 };
 
 #[derive(Debug, Serialize)]
@@ -24,6 +24,7 @@ pub fn build_router(service: VaultService) -> Router {
         .route("/v1/index", post(index))
         .route("/v1/search", post(search))
         .route("/v1/context", post(context))
+        .route("/v1/ask", post(ask))
         .with_state(service)
 }
 
@@ -61,6 +62,15 @@ async fn context(
     Ok(Json(service.context(request).await?))
 }
 
+async fn ask(
+    State(service): State<VaultService>,
+    request: Result<Json<AskRequest>, JsonRejection>,
+) -> Result<Json<AskResponse>, HttpError> {
+    let Json(request) =
+        request.map_err(|_| HttpError::bad_request("invalid Ask request JSON or fields".into()))?;
+    Ok(Json(service.ask(request).await?))
+}
+
 struct HttpError(ErrorResponse);
 
 impl HttpError {
@@ -93,6 +103,17 @@ impl IntoResponse for HttpError {
             | ErrorCode::IndexMissing
             | ErrorCode::IndexRepairRequired => StatusCode::CONFLICT,
             ErrorCode::IndexBusy => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::LlmNotConfigured | ErrorCode::LlmUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            ErrorCode::LlmRateLimited => StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::LlmTimeout => StatusCode::GATEWAY_TIMEOUT,
+            ErrorCode::LlmAuthentication
+            | ErrorCode::LlmBalance
+            | ErrorCode::LlmRejected
+            | ErrorCode::LlmInvalidResponse
+            | ErrorCode::LlmTruncated
+            | ErrorCode::AnswerInvalid => StatusCode::BAD_GATEWAY,
             ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(self.0)).into_response()

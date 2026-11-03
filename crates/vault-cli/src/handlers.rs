@@ -111,8 +111,28 @@ pub(crate) async fn handle_context(common: &CommonArgs, args: ContextArgs) -> Re
     print_output(&output)
 }
 
-pub(crate) fn handle_ask(_common: &CommonArgs, _args: AskArgs) -> Result<(), String> {
-    Err("ask 功能尚未实现".to_string())
+pub(crate) async fn handle_ask(common: &CommonArgs, args: AskArgs) -> Result<(), String> {
+    let args = args.context;
+    check_server(args.server)?;
+    let request = vault_core::AskRequest {
+        vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
+        files: common.files.clone(),
+        query: args.query,
+        mode: args.mode.into(),
+        limit: args.limit.map(usize::from),
+        max_chars: args.max_chars.map(|n| n.get()),
+    };
+    let response = DaemonClient::new(args.server)
+        .map_err(|error| error.to_string())?
+        .ask(&request)
+        .await
+        .map_err(|error| error.to_string())?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&response).map_err(|error| error.to_string())?
+    } else {
+        response.answer
+    };
+    print_output(&output)
 }
 
 pub(crate) async fn handle_status(common: &CommonArgs, args: StatusArgs) -> Result<(), String> {

@@ -148,6 +148,14 @@ pub struct ContextResponse {
     pub context: String,
 }
 
+/// Ask uses the same retrieval inputs as Context, with generation added afterward.
+pub type AskRequest = ContextRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskResponse {
+    pub answer: String,
+}
+
 /// SQLite, vector updates and keyword publication must all succeed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
@@ -166,6 +174,16 @@ pub enum ErrorCode {
     IndexMissing,
     IndexStale,
     IndexRepairRequired,
+    LlmNotConfigured,
+    LlmAuthentication,
+    LlmBalance,
+    LlmRateLimited,
+    LlmTimeout,
+    LlmUnavailable,
+    LlmRejected,
+    LlmInvalidResponse,
+    LlmTruncated,
+    AnswerInvalid,
     Internal,
 }
 

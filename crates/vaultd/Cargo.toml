@@ -8,6 +8,7 @@ tokenizers = { workspace = true }
 vault-core = { path = "../vault-core" }
 async-trait = { workspace = true }
 qdrant-client = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
 url = { workspace = true }
 
 axum = { workspace = true }
