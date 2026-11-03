@@ -78,6 +78,9 @@ struct Daemon {
 }
 impl Daemon {
     fn start(f: &Fixture, _: &str) -> Self {
+        Self::start_with_model(f, None)
+    }
+    fn start_with_model(f: &Fixture, llm: Option<Arc<dyn vaultd::llm::LanguageModel>>) -> Self {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (shutdown, stop) = tokio::sync::oneshot::channel();
         let vault = f.vault.clone();
@@ -90,9 +93,12 @@ impl Daemon {
                 .build()
                 .unwrap()
                 .block_on(async move {
-                    let service = vaultd::service::VaultService::open(&vault, &data, vectors)
+                    let mut service = vaultd::service::VaultService::open(&vault, &data, vectors)
                         .await
                         .unwrap();
+                    if let Some(llm) = llm {
+                        service = service.with_language_model(llm);
+                    }
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     ready_tx
                         .send(listener.local_addr().unwrap().to_string())
@@ -414,6 +420,105 @@ fn real_cli_context_uses_deleted_snapshot_sources_and_preserves_text_and_json() 
     }
     failed(
         f.cli("127.0.0.1:1", &["context", "alpha", "--json"], &scope),
+        "cannot connect to vaultd",
+    );
+}
+
+#[test]
+fn real_cli_ask_uses_context_and_model_with_snapshot_scope_and_typed_failures() {
+    let f = Fixture::new();
+    fs::create_dir(f.vault.join("nested")).unwrap();
+    fs::write(f.vault.join("nested/note.md"), "# Rust\n\nalpha 中文\n").unwrap();
+    fs::write(f.vault.join("other.md"), "alpha EXCLUDED").unwrap();
+    let llm = Arc::new(support::FakeLanguageModel::default());
+    let mut daemon = Daemon::start_with_model(&f, Some(llm.clone()));
+    let address = daemon.address();
+    json(f.cli(&address, &["index", "--json"], &[]));
+    fs::remove_file(f.vault.join("nested/note.md")).unwrap();
+    fs::remove_dir(f.vault.join("nested")).unwrap();
+    let scope = ["--files", "nested/note.md"];
+    let expected = "公开回答。[1]\n\n来源：\n[1] nested/note.md:3-3";
+    for mode in ["keyword", "semantic", "hybrid"] {
+        assert_eq!(
+            json(f.cli(
+                &address,
+                &[
+                    "ask",
+                    "alpha",
+                    "--mode",
+                    mode,
+                    "--limit",
+                    "1",
+                    "--max-chars",
+                    "8000",
+                    "--json"
+                ],
+                &scope
+            )),
+            serde_json::json!({"answer":expected})
+        );
+    }
+    f.vectors.search_calls.lock().unwrap().clear();
+    let text = f.cli(&address, &["ask", "alpha"], &scope);
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(text.stdout).unwrap(),
+        format!("{expected}\n")
+    );
+    assert_eq!(f.vectors.search_calls.lock().unwrap().len(), 2);
+    assert_eq!(llm.calls.lock().unwrap().len(), 4);
+    assert!(
+        llm.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, user)| user.contains("alpha 中文") && !user.contains("EXCLUDED"))
+    );
+    assert_eq!(
+        json(f.cli(
+            &address,
+            &["ask", "alpha", "--max-chars", "1", "--json"],
+            &scope
+        ))["answer"],
+        vaultd::service::INSUFFICIENT_EVIDENCE
+    );
+    assert_eq!(llm.calls.lock().unwrap().len(), 4);
+    *llm.result.lock().unwrap() = Err(vaultd::llm::LlmError::Authentication);
+    failed(
+        f.cli(&address, &["ask", "alpha", "--json"], &scope),
+        "authentication",
+    );
+    *llm.result.lock().unwrap() = Ok("fake source [99]".into());
+    failed(
+        f.cli(&address, &["ask", "alpha", "--json"], &scope),
+        "invalid citations",
+    );
+    f.vectors.fail_apply.store(true, Ordering::SeqCst);
+    failed(
+        f.cli(&address, &["index", "--json"], &[]),
+        "run index again",
+    );
+    failed(
+        f.cli(&address, &["ask", "alpha", "--json"], &scope),
+        "run index again to repair",
+    );
+    for args in [
+        vec!["ask", "alpha", "--max-chars", "0"],
+        vec!["ask", "alpha", "--limit", "51"],
+        vec!["ask", "alpha", "--unknown"],
+        vec!["ask", "alpha", "--timeout-secs", "120"],
+    ] {
+        let output = f.cli("127.0.0.1:1", &args, &[]);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("cannot connect"));
+    }
+    failed(
+        f.cli("127.0.0.1:1", &["ask", "alpha", "--json"], &scope),
         "cannot connect to vaultd",
     );
 }

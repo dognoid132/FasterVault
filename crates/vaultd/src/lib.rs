@@ -7,6 +7,7 @@ mod test_support;
 pub mod context;
 pub mod files;
 pub mod http;
+pub mod llm;
 mod markdown;
 pub mod qdrant;
 pub mod retrieval;

@@ -3,7 +3,7 @@
 A Rust CLI and local daemon for searching an Obsidian Vault. SQLite keeps source
 snapshots, Tantivy handles keyword search, and Qdrant Cloud Inference handles
 embedding and semantic search. V1 targets a single Vault and manual indexing;
-keyword, semantic and hybrid retrieval and source Context are available; ask and MCP remain later work. No Python service is required.
+keyword, semantic and hybrid retrieval, source Context and a minimal Ask are available; MCP remains later work. Ask has local mock coverage; live DeepSeek verification is pending. No Python service is required.
 
 ## W03: inspect Markdown source chunks
 
@@ -682,3 +682,49 @@ still use the saved snapshot until index runs again.
 W10 functional checks use replacement vectors and the real CLI/router/stores.
 Manual evidence review, recall tuning and the live Cloud Context performance
 baseline remain follow-up work. See `docs/w10-implementation.md`.
+
+
+## W11: single-turn Ask through DeepSeek
+
+Ask prepares one existing Context, sends the selected evidence and question to
+DeepSeek once, validates numeric citations, then appends the real source paths
+and line numbers. It does not add an agent, change indexing or retry generation.
+`LanguageModel` is a small injected interface; provider HTTP details live in
+`llm.rs`, while retrieval, prompts and citation rules stay in the service.
+
+Optional `[llm]` settings are shown, commented out, in `config/example.toml`.
+Use the ignored `config/vaultd.local.toml` and fill its `api_key` field. Do not put
+real credentials in the tracked example. The local template already has an empty
+key; an explicit `[llm]` section requires a nonempty key, HTTPS URL, model and
+positive timeout/output limit. Omitting the entire section keeps search/context
+available and makes Ask report `llm_not_configured`.
+
+```bash
+cargo run -p vaultd -- --config config/vaultd.local.toml --qdrant-config config/qdrant.local.toml
+# Use the same Vault configured in the daemon:
+vault --vault fixtures/vault ask "如何取消后台任务？"
+vault --vault fixtures/vault ask "如何取消后台任务？" --mode hybrid --limit 5 --max-chars 8000 --json
+```
+
+HTTP: `POST /v1/ask` accepts the same fields as `/v1/context` and returns only
+`{"answer":"..."}`. CLI prints that answer, or the same object with `--json`.
+Default retrieval is hybrid. An empty Context returns the fixed insufficient
+local evidence message without a model request; provider failures, invalid
+citations and truncated output are errors, not refusals.
+
+Questions are limited to 2000 characters; complete system+user text to 12000.
+Context still defaults to 8000 characters. These are character checks, not exact
+LLM token counting; semantic/hybrid queries also retain E5's existing 512-token
+query limit. Model output defaults in the example to 1024 tokens, thinking is
+explicitly disabled, and only a final `stop` response is accepted.
+
+Model timeout is configured in seconds (1–86400), with 60 in the example; output
+limit is 1–393216 for the current DeepSeek protocol. CLI Ask always waits at most
+105 seconds, including retrieval. Raising the model timeout can cause the CLI to
+stop waiting first. A timeout does not prove cancellation or prevent billing.
+
+`fixtures/ask/` contains synthetic public notes and four example questions for
+future live checks. They have not been indexed or sent to Cloud by this change.
+No private notes or queries were sent to DeepSeek. Source-number validation does
+not verify that a claim follows from its source. Live HTTPS/account checks and
+human answer-quality evaluation remain pending; see [W11 implementation](docs/w11-implementation.md).

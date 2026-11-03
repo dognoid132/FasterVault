@@ -45,7 +45,7 @@ pub struct SearchArgs {
 pub struct ContextArgs {
     pub query: String,
 
-    /// Retrieval method; hybrid is the default for context.
+    /// Retrieval method; hybrid is the default for evidence preparation.
     #[arg(long, value_enum, default_value_t = RetrievalMode::Hybrid)]
     pub mode: RetrievalMode,
 
@@ -66,7 +66,8 @@ pub struct ContextArgs {
 
 #[derive(Args, Debug)]
 pub struct AskArgs {
-    pub query: String,
+    #[command(flatten)]
+    pub context: ContextArgs,
 }
 
 #[derive(Args, Debug)]

@@ -246,6 +246,93 @@ fn context_hybrid_allows_cloud_latency_and_sends_explicit_limits() {
 }
 
 #[test]
+fn ask_client_defaults_and_overrides_share_text_json_and_a_longer_timeout() {
+    let f = Fixture::new();
+    let response = json!({"answer":"公开回答。[1]\n\n来源：\n[1] note.md:1-1"});
+    for (as_json, mode) in [(false, None), (true, Some("keyword"))] {
+        let (address, worker) = server(
+            "/v1/ask",
+            "200 OK",
+            response.clone(),
+            Duration::from_millis(2200),
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vault"));
+        command.args(["ask", "alpha", "--server", &address, "--files", "note.md"]);
+        if let Some(mode) = mode {
+            command.args(["--mode", mode, "--limit", "3", "--max-chars", "7000"]);
+        }
+        if as_json {
+            command.arg("--json");
+        }
+        let output = command.current_dir(&f.0).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if as_json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                response
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("{}\n", response["answer"].as_str().unwrap())
+            );
+        }
+        let request = worker.join().unwrap();
+        assert_eq!(
+            request["vault_path"],
+            fs::canonicalize(&f.0).unwrap().to_str().unwrap()
+        );
+        assert_eq!(request["query"], "alpha");
+        assert_eq!(request["files"], json!(["note.md"]));
+        assert_eq!(request["mode"], mode.unwrap_or("hybrid"));
+        if mode.is_some() {
+            assert_eq!(request["limit"], 3);
+            assert_eq!(request["max_chars"], 7000);
+        } else {
+            assert!(request.get("limit").is_none());
+            assert!(request.get("max_chars").is_none());
+        }
+    }
+}
+
+#[test]
+fn ask_client_errors_never_become_successful_answers() {
+    let f = Fixture::new();
+    for (status, response, expected) in [
+        (
+            "503 Service Unavailable",
+            json!({"code":"llm_not_configured","message":"Ask requires an [llm] configuration"}),
+            "[llm]",
+        ),
+        (
+            "502 Bad Gateway",
+            json!({"code":"llm_authentication","message":"LLM authentication failed"}),
+            "authentication",
+        ),
+        (
+            "200 OK",
+            json!({"unexpected":"not an answer"}),
+            "invalid ask response",
+        ),
+    ] {
+        let (address, worker) = server("/v1/ask", status, response, Duration::ZERO);
+        let output = Command::new(env!("CARGO_BIN_EXE_vault"))
+            .args(["ask", "alpha", "--json", "--server", &address])
+            .current_dir(&f.0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn server_errors_keep_the_failure_phase_and_never_print_success_json() {
     let f = Fixture::new();
     let (address, worker) = server(

@@ -9,6 +9,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use vaultd::http::build_router;
 use vaultd::{
+    llm::DeepSeekClient,
     qdrant::{QdrantConfig, QdrantStore},
     service::VaultService,
 };
@@ -62,6 +63,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     // Load and validate the configuration before binding the TCP listener.
     let config = load_config(&cli.config)?;
+    let llm = config.llm.as_ref().map(DeepSeekClient::new).transpose()?;
 
     info!(vault_path = %config.vault_path.display(), "vault configured");
 
@@ -71,7 +73,7 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &config.collection,
         config.chunking.clone(),
     )?);
-    let service = VaultService::open_with_options(
+    let mut service = VaultService::open_with_options(
         &config.vault_path,
         &config.data_dir,
         vectors,
@@ -79,6 +81,9 @@ async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         config.ranking,
     )
     .await?;
+    if let Some(llm) = llm {
+        service = service.with_language_model(Arc::new(llm));
+    }
     let app = build_router(service);
 
     // Bind the listener only after the configuration has been validated.

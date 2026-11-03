@@ -20,3 +20,15 @@ body_weight = 1.0
 title_boost = 2.0
 rrf_k = 60
 candidate_count = 40 # Omit for max(20, 4 * limit), capped at 200.
+
+# Optional Ask support. Copy this file to config/vaultd.local.toml, uncomment
+# the section and fill api_key there. Never put a real key in this tracked file.
+# Omitting [llm] keeps search/context available; Ask reports not configured.
+# [llm]
+# provider = "deepseek"
+# base_url = "https://api.deepseek.com"
+# model = "deepseek-flash"
+# api_key = ""
+# timeout_secs = 60
+# max_output_tokens = 1024
+# Ask CLI always waits at most 105 seconds, even if this timeout is increased.

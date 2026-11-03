@@ -83,6 +83,23 @@ fn malformed_config_never_prints_secret() {
     .unwrap();
     f.fails("invalid Qdrant config TOML");
 }
+
+#[test]
+fn malformed_or_invalid_llm_configuration_fails_before_network_without_secret_leaks() {
+    let f = Fixture::new();
+    let base = fs::read_to_string(&f.config).unwrap();
+    for llm in [
+        "[llm]\napi_key = SENTINEL_SECRET",
+        "[llm]\nprovider = \"deepseek\"\nbase_url = \"http://SENTINEL_SECRET@example.com\"\nmodel = \"deepseek-flash\"\napi_key = \"SENTINEL_SECRET\"\ntimeout_secs = 60\nmax_output_tokens = 1024",
+    ] {
+        fs::write(&f.config, format!("{base}{llm}\n")).unwrap();
+        f.fails(if llm.contains("base_url") {
+            "llm.base_url"
+        } else {
+            "cannot parse TOML config"
+        });
+    }
+}
 #[test]
 fn unreachable_cloud_prevents_listening_without_printing_secret() {
     let f = Fixture::new();

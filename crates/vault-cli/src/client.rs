@@ -2,12 +2,13 @@ use reqwest::{Client, RequestBuilder, StatusCode, redirect::Policy};
 use serde::de::DeserializeOwned;
 use std::{error::Error, fmt, net::SocketAddr, time::Duration};
 use vault_core::{
-    ContextRequest, ContextResponse, ErrorResponse, IndexRequest, IndexResponse, SearchHit,
-    SearchMode, SearchRequest, ServiceStatus,
+    AskRequest, AskResponse, ContextRequest, ContextResponse, ErrorResponse, IndexRequest,
+    IndexResponse, SearchHit, SearchMode, SearchRequest, ServiceStatus,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(300);
+const ASK_TIMEOUT: Duration = Duration::from_secs(105);
 
 fn retrieval_timeout(mode: SearchMode) -> Duration {
     if mode == SearchMode::Keyword {
@@ -75,6 +76,12 @@ impl fmt::Display for ClientError {
                     write!(
                         f,
                         "; server-side indexing may still be running; check status before retrying"
+                    )?;
+                }
+                if *operation == "ask" {
+                    write!(
+                        f,
+                        "; the model may still process and charge for this request; no automatic retry was made"
                     )?;
                 }
                 Ok(())
@@ -170,6 +177,17 @@ impl DaemonClient {
                 .json(request),
             "context",
             retrieval_timeout(request.mode),
+        )
+        .await
+    }
+
+    pub(crate) async fn ask(&self, request: &AskRequest) -> Result<AskResponse, ClientError> {
+        self.send(
+            self.http
+                .post(format!("{}/v1/ask", self.base_url))
+                .json(request),
+            "ask",
+            ASK_TIMEOUT,
         )
         .await
     }

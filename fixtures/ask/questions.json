@@ -1,0 +1,6 @@
+[
+  {"kind":"single_source","query":"CancellationToken 发出取消信号后，如何确认任务已经结束？","check":"任务需主动观察信号；保留并等待 JoinHandle；引用 cancellation.md。"},
+  {"kind":"multiple_sources","query":"任务取消信号与客户端请求超时，是否都能证明后台操作已经结束？","check":"均不能直接证明；回答分别引用 cancellation.md 和 timeouts.md。"},
+  {"kind":"empty_context","query":"zzzz_no_matching_note_12345","mode":"keyword","check":"空 Context 不调用模型。"},
+  {"kind":"insufficient_evidence","query":"CancellationToken 任务上周实际运行了多少次？","check":"已有笔记没有运行次数；模型应返回固定证据不足说明。"}
+]
