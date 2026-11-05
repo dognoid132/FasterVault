@@ -1,0 +1,21 @@
+[package]
+name = "vault-mcp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+vault-core = { path = "../vault-core" }
+rmcp = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+rmcp = { workspace = true, features = ["client", "transport-child-process"] }
+axum = { workspace = true }
+vaultd = { path = "../vaultd" }
