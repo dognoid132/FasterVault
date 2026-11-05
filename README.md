@@ -3,7 +3,7 @@
 A Rust CLI and local daemon for searching an Obsidian Vault. SQLite keeps source
 snapshots, Tantivy handles keyword search, and Qdrant Cloud Inference handles
 embedding and semantic search. V1 targets a single Vault and manual indexing;
-keyword, semantic and hybrid retrieval, source Context and a minimal Ask are available; MCP remains later work. Ask has local mock coverage; live DeepSeek verification is pending. No Python service is required.
+keyword, semantic and hybrid retrieval, source Context and a minimal Ask are available; a local stdio MCP adapter is available. Ask has local mock coverage; live DeepSeek verification is pending. No Python service is required.
 
 ## W03: inspect Markdown source chunks
 
@@ -728,3 +728,34 @@ future live checks. They have not been indexed or sent to Cloud by this change.
 No private notes or queries were sent to DeepSeek. Source-number validation does
 not verify that a claim follows from its source. Live HTTPS/account checks and
 human answer-quality evaluation remain pending; see [W11 implementation](docs/w11-implementation.md).
+
+
+## W12: local stdio MCP tools
+
+`vault-mcp` exposes `vault_status`, `vault_search`, `vault_context`, and `vault_ask`.
+It forwards to an already running vaultd; it does not start the daemon or index.
+
+```bash
+cargo build --workspace --bins --examples --locked
+./target/debug/vault-mcp --server 127.0.0.1:7878 --vault /absolute/path/to/vault
+```
+
+The second command is normally launched by an MCP client through stdio; it waits
+for protocol messages rather than displaying an interactive prompt. Use
+[the Codex config template](config/codex-mcp.example.toml) with reviewed absolute
+paths and `tool_timeout_sec = 120`. Vault/server are fixed at startup. Search
+returns JSON text; Context returns evidence text; Ask returns an answer and may
+call the configured external model. Unknown parameters are rejected; business
+failures return `isError=true`, while an empty Context remains successful.
+
+For local-only integration, start `./target/debug/examples/fixture_daemon` on
+127.0.0.1:7882. This example always uses two public notes, local SQLite/Tantivy
+and fake vectors/model; its answer says `LOCAL TEST MODEL`. It never contacts
+Qdrant or DeepSeek. Keep it running while using the separately prepared test
+project `.fastervault-dev/w12-codex`.
+
+Full regression: 220 passed, 0 failed, 1 existing timing test ignored. Actual
+Codex CLI 0.148.0 called all four tools successfully using per-invocation `-c`
+settings; automatic project-config loading did not work in the observed setup
+and remains unverified. Real provider checks and human quality acceptance are
+left to the user. See [W12 delivery and reproduction details](docs/w12-implementation.md).

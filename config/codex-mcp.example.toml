@@ -1,0 +1,6 @@
+# Merge into a trusted test project's .codex/config.toml after reviewing paths.
+# Start vaultd separately. This example contains no provider credentials.
+[mcp_servers.fastervault]
+command = "/ABS/PATH/FasterVault/target/debug/vault-mcp"
+args = ["--server", "127.0.0.1:7878", "--vault", "/ABS/PATH/TO/VAULT"]
+tool_timeout_sec = 120

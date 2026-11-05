@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vault-cli", "crates/vaultd", "crates/vault-core"]
+members = ["crates/vault-cli", "crates/vaultd", "crates/vault-core", "crates/vault-mcp"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -25,6 +25,7 @@ tantivy-jieba = "=0.20.0"
 qdrant-client = { version = "=1.20.0", default-features = false, features = ["serde"] }
 url = "2"
 async-trait = "0.1"
+rmcp = { version = "=3.8.0", default-features = false, features = ["server", "macros", "transport-io"] }
 fs2 = "0.4"
 
 tokenizers = { version = "=0.22.1", default-features = false, features = ["onig"] }
