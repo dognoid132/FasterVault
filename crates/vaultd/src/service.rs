@@ -217,7 +217,7 @@ impl VaultService {
             .map_err(ServiceError::Search)?;
         // Pending startup is local only. The user explicitly resumes network work with index.
         if pending.is_none() {
-            let initial = Self::first_import(&mut store)?;
+            let initial = !store.is_imported().map_err(ServiceError::Storage)?;
             let empty = service
                 .vectors
                 .ensure_ready(&service.vault, initial, &service.chunking.fingerprint())
@@ -263,7 +263,7 @@ impl VaultService {
                 service.replay(&runtime, &mut store, &pending)?;
                 tracing::info!("Unfinished index update repaired");
             }
-            let initial = Self::first_import(&mut store)?;
+            let initial = !store.is_imported().map_err(ServiceError::Storage)?;
             let empty = runtime
                 .block_on(service.vectors.ensure_ready(
                     &service.vault,
@@ -514,14 +514,6 @@ impl VaultService {
         })
         .await
         .map_err(ServiceError::Task)?
-    }
-
-    fn first_import(store: &mut SqliteStore) -> Result<bool> {
-        match store.read_snapshot() {
-            Ok(_) => Ok(false),
-            Err(StoreError::NotImported) => Ok(true),
-            Err(error) => Err(ServiceError::Storage(error)),
-        }
     }
 
     fn check_vector_state(store: &SqliteStore, initial: bool, empty: bool) -> Result<()> {

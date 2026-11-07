@@ -187,6 +187,14 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) fn is_imported(&self) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE singleton = 1 AND imported = 1)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn read_snapshot(&mut self) -> Result<ReadSnapshot<'_>> {
         let profile = self.config.fingerprint();
         let transaction = self.connection.transaction()?;
@@ -297,7 +305,7 @@ impl SqliteStore {
 
     /// Reports exact committed operations for derived keyword and vector indexes.
     pub fn import_delta(&mut self, root: &Path, requested: &[PathBuf]) -> Result<ImportOutcome> {
-        self.import_delta_with_hook(root, requested, || {})
+        self.import_batch(root, requested, || {}, false)
     }
 
     fn import_with_hook(
@@ -306,17 +314,8 @@ impl SqliteStore {
         requested: &[PathBuf],
         after_prepare: impl FnOnce(),
     ) -> Result<ImportSummary> {
-        self.import_delta_with_hook(root, requested, after_prepare)
-            .map(|outcome| outcome.files)
-    }
-
-    fn import_delta_with_hook(
-        &mut self,
-        root: &Path,
-        requested: &[PathBuf],
-        after_prepare: impl FnOnce(),
-    ) -> Result<ImportOutcome> {
         self.import_batch(root, requested, after_prepare, false)
+            .map(|outcome| outcome.files)
     }
 
     pub(crate) fn import_pending(
@@ -346,8 +345,9 @@ impl SqliteStore {
             return Err(StoreError::Invalid(
                 "pending imports require service ownership".into(),
             ));
+        } else {
+            self.require_no_pending()?;
         }
-        self.require_no_pending()?;
         let vault = VaultFiles::new(root)?;
         let root = path_text(vault.root())?.to_owned();
         let documents = prepare_documents_with_config(&vault, requested, &self.config)?

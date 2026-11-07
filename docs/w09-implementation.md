@@ -257,3 +257,11 @@ goal, several failures remain, and no-answer vector queries still return
 candidates. This is a measured development-set improvement, not retrieval-quality
 acceptance or proof of generalization. Review gold evidence and use a broader
 independent question set before promoting these overrides to built-in defaults.
+
+## 2026-11-07 review fixes
+
+Keyword Top-K now compares `(score, reverse chunk_id)` during collection, before truncation. Incremental segment layout therefore cannot discard a smaller stable ID at a score tie. Existing stored IDs are used without changing schema/profile or requiring fresh storage; this reads a stored ID for every matching keyword document, so large-query performance remains to be measured. Failed ID reads or invalid scores fail the request rather than returning partial results. Regression covers incremental ties, limits, scope and full rebuild, plus an invalid stored ID.
+
+First-import detection now queries metadata.imported instead of loading and hashing a complete snapshot. Independent imports check pending once before preparation and still recheck within the write transaction. A private forwarding function was removed; CLI Context/Ask share request-field conversion. Token-budget checks at independently callable entry points and all-channel validation before RRF truncation remain intentionally protected.
+
+Validation: 222 passed, 0 failed, 1 existing timing test ignored across workspace/all targets; strict Clippy, formatting and diff whitespace checks pass. No real provider requests were made. Production Rust increased by 20 lines for the correctness fix and explicit failure handling; regression tests added 56 lines.
