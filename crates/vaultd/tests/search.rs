@@ -710,3 +710,59 @@ fn filename_ancestor_title_and_native_phrase_share_title_boost() {
             .is_empty()
     );
 }
+
+#[test]
+fn tied_keyword_results_use_stable_ids_before_truncation() {
+    let fixture = Fixture::new();
+    fixture.write("a/note.md", "equalword");
+    let mut store = fixture.open();
+    let index = SearchIndex::new(&fixture.index);
+    for path in ["a/note.md", "b/note.md", "c/note.md"] {
+        fixture.write(path, "equalword");
+        let outcome = store.import_delta(&fixture.vault, &[]).unwrap();
+        index.apply_changes(&mut store, &outcome.changes).unwrap();
+    }
+    let all = index.search(&mut store, "equalword", 3, &[]).unwrap();
+    let ids: Vec<_> = all.iter().map(|hit| hit.stored.chunk_id).collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(all.iter().all(|hit| hit.score == all[0].score));
+    for limit in [1, 2] {
+        let hits = index.search(&mut store, "equalword", limit, &[]).unwrap();
+        assert_eq!(hits, all[..limit]);
+    }
+    let scoped = index
+        .search(&mut store, "equalword", 1, &["b/note.md".into()])
+        .unwrap();
+    assert_eq!(scoped[0].stored.chunk.file_path, Path::new("b/note.md"));
+    index.rebuild(&mut store).unwrap();
+    assert_eq!(
+        index.search(&mut store, "equalword", 1, &[]).unwrap(),
+        all[..1]
+    );
+}
+
+#[test]
+fn keyword_collection_rejects_invalid_stored_ids() {
+    let fixture = Fixture::new();
+    fixture.write("note.md", "equalword");
+    let (mut store, index) = fixture.ready();
+    let generation = fs::read_to_string(fixture.index.join("CURRENT")).unwrap();
+    let physical = tantivy::Index::open_in_dir(fixture.index.join(generation.trim())).unwrap();
+    physical.tokenizers().register(
+        "vault_bilingual",
+        tantivy::tokenizer::TextAnalyzer::builder(tantivy::tokenizer::SimpleTokenizer::default())
+            .filter(tantivy::tokenizer::LowerCaser)
+            .build(),
+    );
+    let schema = physical.schema();
+    let mut document = tantivy::TantivyDocument::default();
+    document.add_i64(schema.get_field("chunk_id").unwrap(), 0);
+    document.add_text(schema.get_field("text").unwrap(), "equalword");
+    let mut writer = physical.writer_with_num_threads(1, 50_000_000).unwrap();
+    writer.delete_all_documents().unwrap();
+    writer.add_document(document).unwrap();
+    writer.commit().unwrap();
+    drop(writer);
+    let error = index.search(&mut store, "equalword", 1, &[]).unwrap_err();
+    assert!(error.to_string().contains("valid chunk ID and score"));
+}

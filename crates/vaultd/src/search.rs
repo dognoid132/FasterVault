@@ -6,13 +6,17 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     collections::{BTreeSet, HashMap},
     error::Error,
     fmt, fs,
     fs::{File, OpenOptions},
     io::{self, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tantivy::{
@@ -683,20 +687,44 @@ impl ValidatedIndex<'_> {
             ]));
         }
         let searcher = self.reader.searcher();
-        let mut candidates: Vec<(i64, f32)> = searcher
-            .search(&query, &TopDocs::with_limit(limit).order_by_score())?
+        let invalid_document = Arc::new(AtomicBool::new(false));
+        let failed = invalid_document.clone();
+        let chunk_id = fields.chunk_id;
+        // Break ties inside Top-K, before a smaller stable ID can be discarded.
+        // Use existing stored IDs so this fix does not invalidate persisted indexes.
+        let collector =
+            TopDocs::with_limit(limit).tweak_score(move |segment: &tantivy::SegmentReader| {
+                let store = segment.get_store_reader(1).ok();
+                let failed = failed.clone();
+                move |doc, score: f32| {
+                    let id = store
+                        .as_ref()
+                        .and_then(|store| store.get::<TantivyDocument>(doc).ok())
+                        .and_then(|document| {
+                            document
+                                .get_first(chunk_id)
+                                .and_then(|value| value.as_i64())
+                        });
+                    match id {
+                        Some(id) if id > 0 && score.is_finite() => (score, Reverse(id)),
+                        _ => {
+                            failed.store(true, Ordering::Relaxed);
+                            (f32::NEG_INFINITY, Reverse(i64::MAX))
+                        }
+                    }
+                }
+            });
+        let top = searcher.search(&query, &collector)?;
+        // Scoring callbacks cannot return errors. Never turn a failed read into a partial success.
+        if invalid_document.load(Ordering::Relaxed) {
+            return Err(invalid(
+                "cannot read a valid chunk ID and score from the keyword index",
+            ));
+        }
+        Ok(top
             .into_iter()
-            .map(|(score, address)| {
-                let document: TantivyDocument = searcher.doc(address)?;
-                let id = document
-                    .get_first(fields.chunk_id)
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| invalid("index document has no chunk ID"))?;
-                Ok((id, score))
-            })
-            .collect::<Result<_>>()?;
-        candidates.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
-        Ok(candidates)
+            .map(|((score, Reverse(id)), _)| (id, score))
+            .collect())
     }
 
     pub(crate) fn resolve_candidates(

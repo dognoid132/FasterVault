@@ -88,16 +88,23 @@ fn print_output(output: &str) -> Result<(), String> {
         .map_err(|error| format!("cannot write output: {error}"))
 }
 
-pub(crate) async fn handle_context(common: &CommonArgs, args: ContextArgs) -> Result<(), String> {
-    check_server(args.server)?;
-    let request = vault_core::ContextRequest {
+fn context_request(
+    common: &CommonArgs,
+    args: &ContextArgs,
+) -> Result<vault_core::ContextRequest, String> {
+    Ok(vault_core::ContextRequest {
         vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
         files: common.files.clone(),
-        query: args.query,
+        query: args.query.clone(),
         mode: args.mode.into(),
         limit: args.limit.map(usize::from),
         max_chars: args.max_chars.map(|n| n.get()),
-    };
+    })
+}
+
+pub(crate) async fn handle_context(common: &CommonArgs, args: ContextArgs) -> Result<(), String> {
+    check_server(args.server)?;
+    let request = context_request(common, &args)?;
     let response = DaemonClient::new(args.server)
         .map_err(|error| error.to_string())?
         .context(&request)
@@ -114,14 +121,7 @@ pub(crate) async fn handle_context(common: &CommonArgs, args: ContextArgs) -> Re
 pub(crate) async fn handle_ask(common: &CommonArgs, args: AskArgs) -> Result<(), String> {
     let args = args.context;
     check_server(args.server)?;
-    let request = vault_core::AskRequest {
-        vault_path: common.vault.clone().ok_or("Vault path was not resolved")?,
-        files: common.files.clone(),
-        query: args.query,
-        mode: args.mode.into(),
-        limit: args.limit.map(usize::from),
-        max_chars: args.max_chars.map(|n| n.get()),
-    };
+    let request = context_request(common, &args)?;
     let response = DaemonClient::new(args.server)
         .map_err(|error| error.to_string())?
         .ask(&request)
