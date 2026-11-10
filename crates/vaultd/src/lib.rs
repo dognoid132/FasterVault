@@ -9,6 +9,7 @@ pub mod files;
 pub mod http;
 pub mod llm;
 mod markdown;
+mod plan_execute;
 pub mod qdrant;
 pub mod retrieval;
 pub mod search;

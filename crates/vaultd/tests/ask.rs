@@ -65,6 +65,7 @@ impl Fixture {
             files: vec![],
             limit: None,
             max_chars: None,
+            strategy: vault_core::AskStrategy::Direct,
         }
     }
     fn write(&self, path: &str, text: &str) {
@@ -145,7 +146,7 @@ async fn absent_llm_only_disables_ask_and_empty_context_never_generates() {
         service.ask(f.request()).await.unwrap_err().code(),
         ErrorCode::LlmNotConfigured
     );
-    let context = service.context(f.request()).await.unwrap();
+    let context = service.context(f.request().into()).await.unwrap();
     assert!(context.context.contains("alpha"));
     let app = build_router(service.clone());
     let (status, body) = post(&app, "/v1/ask", serde_json::to_value(f.request()).unwrap()).await;

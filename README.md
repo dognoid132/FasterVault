@@ -759,3 +759,37 @@ Codex CLI 0.148.0 called all four tools successfully using per-invocation `-c`
 settings; automatic project-config loading did not work in the observed setup
 and remains unverified. Real provider checks and human quality acceptance are
 left to the user. See [W12 delivery and reproduction details](docs/w12-implementation.md).
+
+
+## W13: bounded Plan-Execute (implemented, unverified)
+
+Ask defaults to the existing `direct` strategy. Opt in explicitly for a multi-step
+question; this example was not executed in the W13 delivery:
+
+```bash
+./target/debug/vault --vault /ABS/PATH/TO/VAULT ask \
+  "比较 CancellationToken 与 abort 的取消行为及限制" \
+  --strategy plan-execute --mode hybrid --limit 5 --max-chars 8000 --json
+```
+
+HTTP `/v1/ask` and MCP `vault_ask` accept `strategy: "plan_execute"` (default:
+`"direct"`). Search/Context do not accept strategy, and responses remain a single
+`answer` string. Existing timeouts/configuration are retained.
+
+The request-local runtime plans up to three queries, retrieves evidence, assembles
+one global Context, checks gaps, optionally performs one supplemental round of at
+most two new queries, checks again and generates a cited answer. Limits are five
+retrieval attempts, two checks, four model-generation attempts and one 90-second
+end-to-end deadline. Vector embedding requests are additional. Unknown JSON,
+model/index errors and timeouts fail without retry or direct fallback.
+
+Every new retrieval checks the first query's fingerprint inside the protected
+query session. Once retrieval is over, checking/generation use owned evidence
+and indexing may proceed. Supplemental hits lead their step's candidate pool;
+step pools are interleaved and deduplicated before existing Context assembly.
+No task persistence, arbitrary tool selection, framework or new dependency.
+
+Per user instruction, W13 only ran compilation/build, not tests or evaluation.
+All new behavior and direct regression remain unverified. The W12 fixture model
+returns fixed answer text and does not implement plan/check JSON. See
+[W13 implementation and deferred work](docs/w13-implementation.md).
