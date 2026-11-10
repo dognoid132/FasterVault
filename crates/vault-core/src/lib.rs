@@ -148,8 +148,64 @@ pub struct ContextResponse {
     pub context: String,
 }
 
-/// Ask uses the same retrieval inputs as Context, with generation added afterward.
-pub type AskRequest = ContextRequest;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskStrategy {
+    #[default]
+    Direct,
+    PlanExecute,
+}
+
+impl AskStrategy {
+    fn is_direct(&self) -> bool {
+        *self == Self::Direct
+    }
+}
+
+/// Strategy belongs to Ask, never to search or Context.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskRequest {
+    pub vault_path: std::path::PathBuf,
+    pub query: String,
+    #[serde(default = "context_mode")]
+    pub mode: SearchMode,
+    #[serde(default)]
+    pub files: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "AskStrategy::is_direct")]
+    pub strategy: AskStrategy,
+}
+
+impl From<ContextRequest> for AskRequest {
+    fn from(request: ContextRequest) -> Self {
+        Self {
+            vault_path: request.vault_path,
+            query: request.query,
+            mode: request.mode,
+            files: request.files,
+            limit: request.limit,
+            max_chars: request.max_chars,
+            strategy: AskStrategy::Direct,
+        }
+    }
+}
+
+impl From<AskRequest> for ContextRequest {
+    fn from(request: AskRequest) -> Self {
+        Self {
+            vault_path: request.vault_path,
+            query: request.query,
+            mode: request.mode,
+            files: request.files,
+            limit: request.limit,
+            max_chars: request.max_chars,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskResponse {
@@ -174,6 +230,11 @@ pub enum ErrorCode {
     IndexMissing,
     IndexStale,
     IndexRepairRequired,
+    IndexChanged,
+    PlanInvalid,
+    EvidenceCheckInvalid,
+    RunBudgetExceeded,
+    RunTimeout,
     LlmNotConfigured,
     LlmAuthentication,
     LlmBalance,

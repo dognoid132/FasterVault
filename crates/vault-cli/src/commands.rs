@@ -68,6 +68,25 @@ pub struct ContextArgs {
 pub struct AskArgs {
     #[command(flatten)]
     pub context: ContextArgs,
+    /// Plan-execute uses multiple model calls and a shared 90-second budget.
+    #[arg(long, value_enum, default_value_t = AskStrategy::Direct)]
+    pub strategy: AskStrategy,
+}
+
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+pub enum AskStrategy {
+    #[default]
+    Direct,
+    PlanExecute,
+}
+
+impl From<AskStrategy> for vault_core::AskStrategy {
+    fn from(strategy: AskStrategy) -> Self {
+        match strategy {
+            AskStrategy::Direct => Self::Direct,
+            AskStrategy::PlanExecute => Self::PlanExecute,
+        }
+    }
 }
 
 #[derive(Args, Debug)]

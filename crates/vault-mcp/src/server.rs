@@ -12,8 +12,8 @@ use std::{
     time::Duration,
 };
 use vault_core::{
-    AskResponse, ContextRequest, ContextResponse, ErrorCode, ErrorResponse, SearchHit, SearchMode,
-    SearchRequest, ServiceStatus,
+    AskRequest, AskResponse, ContextRequest, ContextResponse, ErrorCode, ErrorResponse, SearchHit,
+    SearchMode, SearchRequest, ServiceStatus,
 };
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -62,6 +62,37 @@ struct ContextParams {
     limit: Option<usize>,
     #[schemars(range(min = 1))]
     max_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Strategy {
+    Direct,
+    PlanExecute,
+}
+
+impl From<Strategy> for vault_core::AskStrategy {
+    fn from(strategy: Strategy) -> Self {
+        match strategy {
+            Strategy::Direct => Self::Direct,
+            Strategy::PlanExecute => Self::PlanExecute,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AskParams {
+    #[schemars(length(min = 1, max = 2000))]
+    query: String,
+    #[serde(default)]
+    files: Vec<String>,
+    mode: Option<Mode>,
+    #[schemars(range(min = 1, max = 50))]
+    limit: Option<usize>,
+    #[schemars(range(min = 1))]
+    max_chars: Option<usize>,
+    strategy: Option<Strategy>,
 }
 
 #[derive(Clone)]
@@ -187,18 +218,27 @@ impl VaultMcp {
     }
 
     #[tool(
-        description = "Ask the daemon's configured DeepSeek model for a cited answer. Sends the question and selected evidence to that provider, adding latency and possible charges. Defaults to hybrid retrieval; never retries automatically.",
+        description = "Ask the daemon's configured model for a cited answer. Default strategy is direct; plan_execute may make up to four model calls and five retrievals within 90 seconds. Sends the question and evidence to the provider with possible charges. Defaults to hybrid retrieval; never retries automatically.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
             open_world_hint = true
         )
     )]
-    async fn vault_ask(&self, Parameters(params): Parameters<ContextParams>) -> CallToolResult {
-        let request = match self.context_request(params) {
+    async fn vault_ask(&self, Parameters(params): Parameters<AskParams>) -> CallToolResult {
+        let strategy = params.strategy.map(Into::into).unwrap_or_default();
+        let request = match self.context_request(ContextParams {
+            query: params.query,
+            files: params.files,
+            mode: params.mode,
+            limit: params.limit,
+            max_chars: params.max_chars,
+        }) {
             Ok(request) => request,
             Err(error) => return tool_result(Err(error)),
         };
+        let mut request = AskRequest::from(request);
+        request.strategy = strategy;
         let result = self
             .send::<AskResponse>(
                 self.http
@@ -353,7 +393,11 @@ mod tests {
             server.vault_status(Parameters(Empty {})).await,
             server.vault_search(Parameters(search)).await,
             server.vault_context(Parameters(context())).await,
-            server.vault_ask(Parameters(context())).await,
+            server
+                .vault_ask(Parameters(
+                    serde_json::from_value(serde_json::json!({"query":"q"})).unwrap(),
+                ))
+                .await,
         ];
         for result in results {
             assert_eq!(result.is_error, Some(true));

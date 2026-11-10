@@ -101,20 +101,23 @@ impl IntoResponse for HttpError {
             ErrorCode::VaultMismatch
             | ErrorCode::IndexStale
             | ErrorCode::IndexMissing
+            | ErrorCode::IndexChanged
             | ErrorCode::IndexRepairRequired => StatusCode::CONFLICT,
             ErrorCode::IndexBusy => StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::LlmNotConfigured | ErrorCode::LlmUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             ErrorCode::LlmRateLimited => StatusCode::TOO_MANY_REQUESTS,
-            ErrorCode::LlmTimeout => StatusCode::GATEWAY_TIMEOUT,
+            ErrorCode::LlmTimeout | ErrorCode::RunTimeout => StatusCode::GATEWAY_TIMEOUT,
             ErrorCode::LlmAuthentication
             | ErrorCode::LlmBalance
             | ErrorCode::LlmRejected
             | ErrorCode::LlmInvalidResponse
             | ErrorCode::LlmTruncated
-            | ErrorCode::AnswerInvalid => StatusCode::BAD_GATEWAY,
-            ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            | ErrorCode::AnswerInvalid
+            | ErrorCode::PlanInvalid
+            | ErrorCode::EvidenceCheckInvalid => StatusCode::BAD_GATEWAY,
+            ErrorCode::Internal | ErrorCode::RunBudgetExceeded => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(self.0)).into_response()
     }

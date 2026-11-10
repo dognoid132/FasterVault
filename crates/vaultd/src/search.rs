@@ -610,6 +610,10 @@ pub(crate) struct ValidatedIndex<'a> {
 }
 
 impl ValidatedIndex<'_> {
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.snapshot.fingerprint
+    }
+
     pub(crate) fn files(&self) -> Vec<PathBuf> {
         self.paths.iter().map(PathBuf::from).collect()
     }

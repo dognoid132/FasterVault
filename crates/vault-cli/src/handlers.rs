@@ -119,9 +119,11 @@ pub(crate) async fn handle_context(common: &CommonArgs, args: ContextArgs) -> Re
 }
 
 pub(crate) async fn handle_ask(common: &CommonArgs, args: AskArgs) -> Result<(), String> {
+    let strategy = args.strategy.into();
     let args = args.context;
     check_server(args.server)?;
-    let request = context_request(common, &args)?;
+    let mut request = vault_core::AskRequest::from(context_request(common, &args)?);
+    request.strategy = strategy;
     let response = DaemonClient::new(args.server)
         .map_err(|error| error.to_string())?
         .ask(&request)
