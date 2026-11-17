@@ -11,9 +11,8 @@ use std::{
 use tokenizers::Tokenizer;
 use vault_core::NoteChunk;
 
-pub const TOKENIZER_REVISION: &str = "fd1525a9fd15316a2d503bf26ab031a61d056e98";
-pub const TOKENIZER_SHA256: &str =
-    "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39";
+pub const TOKENIZER_REVISION: &str = include_str!("../../../assets/tokenizer-revision.txt");
+pub const TOKENIZER_SHA256: &str = include_str!("../../../assets/tokenizer-sha256.txt");
 static TOKENIZER: OnceLock<Result<Arc<Tokenizer>, String>> = OnceLock::new();
 
 /// Index-time settings. Changing these requires fresh storage, never a silent reimport.
@@ -80,7 +79,7 @@ pub(crate) fn tokenizer() -> io::Result<Arc<Tokenizer>> {
     TOKENIZER
         .get_or_init(|| {
             let bytes = std::fs::read(tokenizer_path()).map_err(|_| {
-                "missing E5 tokenizer; run cargo run -p vaultd --example prepare_tokenizer"
+                "missing E5 tokenizer; run ./setup.sh from the source checkout; developers can also use cargo run -p vaultd --example prepare_tokenizer"
                     .to_owned()
             })?;
             if format!("{:x}", Sha256::digest(&bytes)) != TOKENIZER_SHA256 {

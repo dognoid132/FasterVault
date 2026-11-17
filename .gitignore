@@ -1,10 +1,29 @@
-/target
-.env
-.DS_Store
-.idea
-.vscode
-*.swp
+# Build and local packages
+/target/
+/dist/
+/artifacts/
+/logs/
+/.cache/
 
+# Private configuration and runtime data
+.env
+.env.*
+!.env.example
+config/*.local.toml
 .fastervault-dev/
 .fastervault/
-config/*.local.toml
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+
+# Editor / OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

@@ -1,5 +1,5 @@
-vault_path = "./fixtures/vault"
-data_dir = "./.fastervault/w09"
+vault_path = "/ABS/PATH/TO/VAULT"
+data_dir = "/ABS/PATH/TO/DATA"
 listen_addr = "127.0.0.1:7878"
 collection = "fastervault_v3"
 
@@ -11,7 +11,7 @@ overlap_tokens = 32
 title_tokens = 96
 
 # Query-only settings; restart vaultd to apply, without rebuilding the index.
-# Provisional W09 dev-set tuning; built-in defaults remain unchanged.
+# Optional query overrides; built-in defaults remain unchanged.
 [ranking]
 default_limit = 5
 keyword_weight = 2.0
