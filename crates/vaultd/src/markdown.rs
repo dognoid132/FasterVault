@@ -79,7 +79,7 @@ pub(crate) fn tokenizer() -> io::Result<Arc<Tokenizer>> {
     TOKENIZER
         .get_or_init(|| {
             let bytes = std::fs::read(tokenizer_path()).map_err(|_| {
-                "missing E5 tokenizer; run scripts/init.sh (or the installed setup script); developers can also use cargo run -p vaultd --example prepare_tokenizer"
+                "missing E5 tokenizer; run ./setup.sh from the source checkout; developers can also use cargo run -p vaultd --example prepare_tokenizer"
                     .to_owned()
             })?;
             if format!("{:x}", Sha256::digest(&bytes)) != TOKENIZER_SHA256 {

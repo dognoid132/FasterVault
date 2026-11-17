@@ -20,64 +20,75 @@ release. Keyword search uses local data; indexing and vector retrieval send text
 to Qdrant Cloud, and Ask sends the question and selected evidence to DeepSeek.
 Using MCP Context also exposes the selected evidence to the calling client.
 
-## Build and install
+## Setup (macOS)
 
-Initial scope: native macOS, with Rust/Cargo, Xcode Command Line Tools, Bash,
-`curl` and `shasum` (or `sha256sum`). Other platforms are not verified.
+Install [Rust/Cargo](https://rustup.rs) and Xcode Command Line Tools first
+(`xcode-select --install`). Setup also needs Bash, curl and shasum/sha256sum.
+macOS ARM64 builds are covered by CI; other systems are not supported by setup.
 No prebuilt downloads are published.
 
 ```bash
-git clone https://github.com/dognoid132/FasterVault.git
+git clone --branch dev https://github.com/dognoid132/FasterVault.git
 cd FasterVault
-git switch dev
-bash scripts/build-local.sh
-bash scripts/install-local.sh --from dist/fastervault-local
+./setup.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The build creates a local package containing `vault`, `vaultd`, `vault-mcp`, setup
-scripts and public templates. It does not include credentials, notes or indexes.
-Choose a different output with `--output /path/to/new-package`; an existing output
-is never deleted automatically. Installation defaults to `~/.local`; use
-`--prefix /your/prefix` to change it. To update existing binaries, explicitly add
-`--replace`. Private configuration and index data are never overwritten.
+One command builds and installs `vault`, `vaultd` and `vault-mcp`, downloads the
+checksum-pinned tokenizer, and creates missing local configuration templates.
+It prints the configuration directory and exact daemon command. It does not
+install system dependencies, modify your shell, start services, index notes or
+call a model. Add the PATH line to your shell configuration if needed.
 
-GitHub Actions runs the same native build script. It does not run tests, contact
-model services, publish releases or upload binary artifacts.
-
-## Initialize and configure
-
-After installing:
+Installation defaults to `~/.local`; configuration defaults to
+`${XDG_CONFIG_HOME:-$HOME/.config}/fastervault`. Override either if needed:
 
 ```bash
-bash "$HOME/.local/share/fastervault/scripts/init.sh" \
-  --config-dir "$HOME/.config/fastervault"
+./setup.sh --prefix /your/prefix --config-dir /your/config-directory
 ```
 
-Alternatively run `bash scripts/init.sh` from the source checkout. Initialization
-downloads the pinned E5 tokenizer and creates missing configuration templates;
-it does not start services, index notes or invoke a model. Existing configuration
-files are kept. Downloads require network access and are checked against SHA-256.
-The cache follows `FASTERVAULT_TOKENIZER`, then `XDG_CACHE_HOME`, then
-`~/.cache/fastervault/<revision>/tokenizer.json`.
+For updates, pull the latest code and run `./setup.sh --replace`. Existing
+configuration, notes and indexes are kept; only the binaries and installed README
+are replaced. Without `--replace`, existing binaries cause an explicit error.
+The source checkout can be removed after setup, but keep it if you want to update
+by rebuilding later.
 
-Edit these local files:
+## Configure manually
 
-- `vaultd.local.toml`: set absolute `vault_path` and `data_dir`, loopback
-  `listen_addr`, and a dedicated Qdrant `collection`. Optional `[llm]` settings
-  enable DeepSeek; keep the API key in this private file.
-- `qdrant.local.toml`: fill in the Qdrant Cloud gRPC HTTPS endpoint and API key.
-- `codex-mcp.example.toml`: optional MCP template; replace its executable and
-  vault paths before adding it to your client's configuration.
+Before starting, edit the generated files (normally `~/.config/fastervault`):
 
-`data_dir` must be outside the vault. Absolute paths avoid depending on the launch
-working directory; relative paths still resolve from that directory. Restrict
-private configuration permissions to your user. Qdrant is required to start the
-daemon; omitting `[llm]` leaves search/Context available but disables Ask.
+- `vaultd.local.toml`: replace the absolute `vault_path` and `data_dir` placeholders,
+  and choose a dedicated Qdrant `collection`. The default listen address is
+  `127.0.0.1:7878`.
+- `qdrant.local.toml`: enter your Qdrant Cloud gRPC HTTPS endpoint and API key.
+- Optional Ask: uncomment `[llm]` in `vaultd.local.toml` and fill the DeepSeek
+  model/API key. Without this section, search/Context work but Ask is disabled.
+- Optional MCP: edit `codex-mcp.example.toml` with the installed binary's absolute
+  path and the same vault path; register it with your client as described below.
+
+Private templates are created with mode 0600 and never overwritten by setup.
+Qdrant is required for daemon startup. Keep `data_dir` outside the vault and use
+absolute paths to avoid depending on the launch directory. Relative paths still
+resolve from that directory; setup never migrates existing data.
+
+The tokenizer cache follows `FASTERVAULT_TOKENIZER`, then `XDG_CACHE_HOME`, then
+`~/.cache/fastervault/<revision>/tokenizer.json`. Leave it in place after setup;
+the daemon loads it locally and never downloads it on request.
+
+For build-only use (also used by GitHub Actions):
+
+```bash
+./setup.sh --build-only
+```
+
+This compiles the three native release binaries without installing, downloading
+tokenizers or creating configuration. CI does not run tests, contact model
+services, publish releases or upload binary artifacts.
 
 ## Start and use
 
-Start the daemon in one terminal:
+Use the configuration directory printed by setup; the examples below assume
+`~/.config/fastervault`. Start the daemon in one terminal:
 
 ```bash
 vaultd --config "$HOME/.config/fastervault/vaultd.local.toml" \
