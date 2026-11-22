@@ -14,10 +14,11 @@ Cloud provides embeddings and vector search. DeepSeek is optional for answers.
 - Four local MCP tools: status, search, context and ask.
 
 One daemon serves one vault. Index updates are manual; no file watcher or note
-editing is provided. Plan-Execute is experimental: it compiles, but its behavior
-and benefit over direct RAG have not been verified. This is not a quality-certified
-release. Keyword search uses local data; indexing and vector retrieval send text
-to Qdrant Cloud, and Ask sends the question and selected evidence to DeepSeek.
+editing is provided. Plan-Execute is experimental: its orchestration has local
+regression coverage, but real-provider behavior and benefit over direct RAG remain
+unverified. This is not a quality-certified release. Keyword search uses local
+data; indexing and vector retrieval send text to Qdrant Cloud, and Ask sends the
+question and selected evidence to DeepSeek.
 Using MCP Context also exposes the selected evidence to the calling client.
 
 ## Setup (macOS)

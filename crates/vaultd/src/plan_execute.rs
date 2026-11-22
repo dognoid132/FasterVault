@@ -179,6 +179,11 @@ pub(crate) async fn run(
 
 impl Run<'_> {
     async fn execute(&mut self) -> Result<AskResponse> {
+        // Include preflight in the total deadline and release read protection before planning.
+        self.service
+            .check_search_ready(&self.request.vault_path, &self.request.files)
+            .await?;
+        self.ensure_time()?;
         let user = format!(
             "检索方式：{:?}\n问题：\n{}",
             self.request.mode, self.request.query
@@ -334,10 +339,10 @@ impl Run<'_> {
         // Ranks remain local to each query; raw scores are never added across queries.
         for rank in 0..pools.iter().map(Vec::len).max().unwrap_or(0) {
             for pool in &pools {
-                if let Some(hit) = pool.get(rank) {
-                    if seen.insert(hit.stored.chunk_id) {
-                        hits.push((*hit).clone());
-                    }
+                if let Some(hit) = pool.get(rank)
+                    && seen.insert(hit.stored.chunk_id)
+                {
+                    hits.push((*hit).clone());
                 }
             }
         }

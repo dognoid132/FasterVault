@@ -56,6 +56,8 @@ pub struct FakeVectors {
     pub body_hits: Mutex<Option<Vec<(i64, f32)>>>,
     pub fail_search_field: Mutex<Option<vaultd::retrieval::VectorField>>,
     pub search_calls: Mutex<Vec<(vaultd::retrieval::VectorField, usize, Vec<PathBuf>)>>,
+    pub search_queries: Mutex<Vec<String>>,
+    pub query_hits: Mutex<BTreeMap<String, Vec<(i64, f32)>>>,
     pub fail_connect: AtomicBool,
     pub collection_missing: AtomicBool,
     pub fail_apply: AtomicBool,
@@ -146,7 +148,7 @@ impl VectorStore for FakeVectors {
     }
     async fn search(
         &self,
-        _: &str,
+        query: &str,
         field: vaultd::retrieval::VectorField,
         limit: usize,
         files: &[PathBuf],
@@ -155,8 +157,12 @@ impl VectorStore for FakeVectors {
             .lock()
             .unwrap()
             .push((field, limit, files.to_vec()));
+        self.search_queries.lock().unwrap().push(query.into());
         if *self.fail_search_field.lock().unwrap() == Some(field) {
             return Err(QdrantError("injected channel failure".into()));
+        }
+        if let Some(hits) = self.query_hits.lock().unwrap().get(query).cloned() {
+            return Ok(hits);
         }
         let selected = match field {
             vaultd::retrieval::VectorField::Title => &self.title_hits,

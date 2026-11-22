@@ -205,7 +205,22 @@ async fn four_tools_preserve_routes_defaults_scope_responses_and_daemon_errors()
         assert_eq!(request["max_chars"], 7000);
         assert_eq!(request["mode"], "keyword");
     }
+    let result = call(&client, "vault_ask", json!({"query":"q","strategy":"plan_execute","files":["deleted/note.md"],"mode":"keyword","limit":3,"max_chars":7000})).await;
+    assert_ne!(result.is_error, Some(true));
+    {
+        let captured = requests.lock().unwrap();
+        let request = &captured.last().unwrap().2;
+        assert_eq!(request["strategy"], "plan_execute");
+        assert_eq!(request["files"], json!(["deleted/note.md"]));
+        assert_eq!(request["mode"], "keyword");
+        assert_eq!(request["limit"], 3);
+        assert_eq!(request["max_chars"], 7000);
+    }
     for (status, code) in [
+        (409, "index_changed"),
+        (502, "plan_invalid"),
+        (502, "evidence_check_invalid"),
+        (504, "run_timeout"),
         (409, "index_repair_required"),
         (400, "invalid_request"),
         (502, "llm_authentication"),

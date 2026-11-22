@@ -1,5 +1,8 @@
 # W13 Plan-Execute implementation — 2026-11-08
 
+> Historical implementation record. Local regression coverage was added on
+> 2026-11-22; see the follow-up below. Real-provider and quality evaluation remain pending.
+
 Status: **implemented and compiled; behavior unverified**. Baseline was clean
 commit `414e492`. The user explicitly deferred tests, live calls, evaluation and
 performance work. No tests were added or run, no daemon or model was invoked,
@@ -117,3 +120,60 @@ regression all remain unverified. Historical test counts are not current W13
 verification. The deterministic W12 fixture model returns answer text rather
 than plan/check JSON, so it is not a Plan-Execute demonstration model. Quality,
 real provider checks and any benefit over direct RAG remain deferred.
+
+
+## 2026-11-22 follow-up
+
+The user authorized completing the logic, restoring local automated tests and
+pushing after successful checks. This supersedes the original test deferral for
+this follow-up only; it does not authorize sending private notes to providers.
+
+Before the first planner call, the Run now checks local query readiness using the
+existing protected query session: missing indexes, pending updates, active updates
+and files absent from the indexed snapshot fail without invoking the model. The
+preflight is inside the same 90-second deadline and releases its read protection
+before planning. It neither pins the first retrieval to an earlier preflight
+fingerprint nor replaces per-retrieval snapshot checks. An index update during
+planning is allowed; after the first actual retrieval, later retrievals must still
+match its fingerprint. Final generation continues using owned evidence without
+holding an index read lock.
+
+A shared private read-admission helper keeps search and preflight behavior aligned.
+The candidate deduplication loop also uses a combined condition to satisfy strict
+Clippy. No query format, index format, public response or runtime budget changed.
+Tokio's test-util feature is enabled only as a dev-dependency, allowing deterministic
+90-second deadline tests without waiting 90 real seconds.
+
+New tests in `crates/vaultd/tests/plan_execute.rs` exercise the public service and
+production HTTP router, using scripted model replies and fake vector stores:
+
+- Preflight failures make zero model calls, and status remains responsive.
+- Scoped retrieval uses saved source text even after the note is deleted.
+- Duplicate initial and supplemental queries avoid repeated retrieval.
+- A supplemental round reaches five retrievals and four model calls, while
+  one global Context limit and source numbering remain in effect.
+- Invalid plans/checks, channel failures, provider errors and bad citations
+  fail without hidden retry or a direct fallback.
+- Pending updates or snapshot changes between retrievals stop the Run.
+- Planning and generation release read protection; generation may finish from
+  owned old evidence after an update.
+- One total deadline spans model stages. A timed-out blocking retrieval retains
+  read protection until its underlying work finishes.
+
+Existing CLI subprocess and MCP subprocess tests additionally verify strategy
+serialization, preserved request scope and propagation of Plan-Execute errors.
+These forwarding tests use local HTTP substitutes; they are separate from the
+runtime tests and do not establish live-provider behavior.
+
+Validation on 2026-11-22:
+
+- `cargo test --locked --offline -p vaultd --test plan_execute`: 15 passed.
+- `cargo test --workspace --all-targets --locked --offline`: 237 passed,
+  0 failed, 1 pre-existing W05 performance test ignored. This was rerun after
+  the Clippy correction.
+- `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`:
+  passed after correcting the nested condition.
+- `cargo fmt --all --check` and `git diff --check`: passed.
+
+Real DeepSeek/Qdrant behavior, retrieval/answer quality, performance and setup
+installation remain outside this follow-up. Direct remains the default strategy.
