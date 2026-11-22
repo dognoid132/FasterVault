@@ -259,7 +259,16 @@ fn ask_client_defaults_and_overrides_share_text_json_and_a_longer_timeout() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vault"));
         command.args(["ask", "alpha", "--server", &address, "--files", "note.md"]);
         if let Some(mode) = mode {
-            command.args(["--mode", mode, "--limit", "3", "--max-chars", "7000"]);
+            command.args([
+                "--mode",
+                mode,
+                "--limit",
+                "3",
+                "--max-chars",
+                "7000",
+                "--strategy",
+                "plan-execute",
+            ]);
         }
         if as_json {
             command.arg("--json");
@@ -290,9 +299,11 @@ fn ask_client_defaults_and_overrides_share_text_json_and_a_longer_timeout() {
         assert_eq!(request["files"], json!(["note.md"]));
         assert_eq!(request["mode"], mode.unwrap_or("hybrid"));
         if mode.is_some() {
+            assert_eq!(request["strategy"], "plan_execute");
             assert_eq!(request["limit"], 3);
             assert_eq!(request["max_chars"], 7000);
         } else {
+            assert!(request.get("strategy").is_none());
             assert!(request.get("limit").is_none());
             assert!(request.get("max_chars").is_none());
         }
@@ -312,6 +323,16 @@ fn ask_client_errors_never_become_successful_answers() {
             "502 Bad Gateway",
             json!({"code":"llm_authentication","message":"LLM authentication failed"}),
             "authentication",
+        ),
+        (
+            "504 Gateway Timeout",
+            json!({"code":"run_timeout","message":"Plan-Execute exceeded its total deadline"}),
+            "total deadline",
+        ),
+        (
+            "409 Conflict",
+            json!({"code":"index_changed","message":"index snapshot changed"}),
+            "snapshot changed",
         ),
         (
             "200 OK",

@@ -16,7 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, Semaphore};
 use vault_core::{
     AskRequest, AskResponse, AskStrategy, ContextRequest, ContextResponse, ErrorCode, IndexRequest,
     IndexResponse, IndexState, SearchHit, SearchMode, SearchRequest, ServiceStatus,
@@ -369,17 +369,7 @@ impl VaultService {
                 "query exceeds the E5 512-token input budget".into(),
             ));
         }
-        if self.updating() {
-            return Err(ServiceError::Busy);
-        }
-        let access = self
-            .access
-            .clone()
-            .try_read_owned()
-            .map_err(|_| ServiceError::Busy)?;
-        if self.updating() {
-            return Err(ServiceError::Busy);
-        }
+        let access = self.query_access()?;
         let service = self.clone();
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
@@ -455,6 +445,43 @@ impl VaultService {
         })
         .await
         .map_err(ServiceError::Task)?
+    }
+
+    /// Reject locally unqueryable requests before paying for a retrieval plan.
+    /// This is a preflight only; every actual retrieval still validates its own snapshot.
+    pub(crate) async fn check_search_ready(&self, vault: &Path, files: &[PathBuf]) -> Result<()> {
+        self.validate_scope(vault, files)?;
+        let access = self.query_access()?;
+        let service = self.clone();
+        let files = files.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _access = access;
+            let mut store = service.open_store(false)?;
+            if store.has_pending().map_err(ServiceError::Storage)? {
+                return Err(ServiceError::NeedsRepair);
+            }
+            SearchIndex::new(&service.index)
+                .query_session(&mut store, &files)
+                .map_err(ServiceError::Search)?;
+            Ok(())
+        })
+        .await
+        .map_err(ServiceError::Task)?
+    }
+
+    fn query_access(&self) -> Result<OwnedRwLockReadGuard<()>> {
+        if self.updating() {
+            return Err(ServiceError::Busy);
+        }
+        let access = self
+            .access
+            .clone()
+            .try_read_owned()
+            .map_err(|_| ServiceError::Busy)?;
+        if self.updating() {
+            return Err(ServiceError::Busy);
+        }
+        Ok(access)
     }
 
     pub fn with_language_model(mut self, llm: Arc<dyn LanguageModel>) -> Self {
