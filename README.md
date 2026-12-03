@@ -1,5 +1,7 @@
 # FasterVault
 
+**English** · [简体中文](README.zh-CN.md)
+
 A Rust CLI and local daemon for searching and asking questions about an Obsidian
 vault. SQLite stores indexed source snapshots; Tantivy provides keyword search and Qdrant
 Cloud provides embeddings and vector search. DeepSeek is optional for answers.
@@ -49,7 +51,7 @@ Installation defaults to `~/.local`; configuration defaults to
 ```
 
 For updates, pull the latest code and run `./setup.sh --replace`. Existing
-configuration, notes and indexes are kept; only the binaries and installed README
+configuration, notes and indexes are kept; only the binaries and installed READMEs
 are replaced. Without `--replace`, existing binaries cause an explicit error.
 The source checkout can be removed after setup, but keep it if you want to update
 by rebuilding later.

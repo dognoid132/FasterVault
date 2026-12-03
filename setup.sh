@@ -104,7 +104,7 @@ install_binaries() {
         [[ "$binary_dir/$name" != "$prefix/bin/$name" ]] || fail 'build and installed binary paths must differ'
         install -m 755 "$binary_dir/$name" "$prefix/bin/$name"
     done
-    install -m 644 "$root/README.md" "$share/README.md"
+    install -m 644 "$root/README.md" "$root/README.zh-CN.md" "$share/"
     printf 'Installed binaries: %s/bin\n' "$prefix"
 }
 copy_missing() {
